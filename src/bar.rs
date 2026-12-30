@@ -997,10 +997,11 @@ fn widget_content(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
         }
         "launcher" => one(wc.s_or("format", LAUNCHER_FMT), fg, actions),
         "reading" => {
+            // Normal: bright white · warm: accent · black & white: gray.
             let color = match w.reading {
-                crate::state::ReadingMode::Off => muted,
+                crate::state::ReadingMode::Off => fg,
                 crate::state::ReadingMode::Warm => accent,
-                crate::state::ReadingMode::Mono => fg,
+                crate::state::ReadingMode::Mono => muted,
             };
             one(wc.s_or("format", READING_FMT), color, actions)
         }
