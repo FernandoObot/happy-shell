@@ -33,7 +33,10 @@ oscuro y un solo color de acento.
   (gamma con azul reducido) → **blanco y negro** (desaturación nativa de niri vía
   `layer-rule`, en GPU) → apagado.
 - **Bandeja del sistema** — StatusNotifierItem por D-Bus (zbus), con iconos del tema o
-  `IconPixmap`, clic para activar y clic derecho para el menú contextual.
+  `IconPixmap`. Si la app exporta un menú **DBusMenu** (`com.canonical.dbusmenu`, como
+  nm-applet, Discord, Steam…), el clic abre ese menú en un popup propio: etiquetas, iconos,
+  separadores, elementos deshabilitados, checks (activar/desactivar) y submenús navegables
+  (con fila «atrás»). Si no tiene menú, se usan `Activate` / `ContextMenu` del protocolo SNI.
 - **Control por IPC** — `happy-shell launcher|power|calendar|reading|close` para atajos del
   compositor, y notificaciones, volumen, red, bluetooth y MPRIS sin scripts externos.
 - **Ligero** — sin GPU para la barra, sin daemons extra, ~25 MB en total con los helpers.
@@ -252,6 +255,9 @@ Teclado en los popups:
   `Inicio/Fin`, `Enter` para abrir, `Esc` para cerrar. Rueda del ratón para desplazar.
 - **Calendario**: `←`/`→` cambian de mes, `Esc` o clic en un día cierran.
 - **Energía**: `↑`/`↓` eligen, `Enter` ejecuta, `Esc` cierra.
+- **Menú de bandeja**: clic en un icono con menú lo abre; clic en una entrada ejecuta su
+  acción (`Event "clicked"`), clic en una entrada con flecha entra al submenú, `←` o
+  `Retroceso` o la fila «atrás» vuelven al nivel anterior, `Esc` cierra.
 
 ## Recursos
 
@@ -304,8 +310,8 @@ Dependencias principales: `smithay-client-toolkit`, `calloop`, `tiny-skia`, `cos
 - [x] **Fase 3** — popups propios con teclado y ratón: launcher en cuadrícula de iconos,
   calendario, menú de energía, notificaciones D-Bus, modo lectura en 3 estados e IPC.
 - [x] **Fase 4** — script `install.sh` y documentación.
-- [ ] **Ideas futuras** — menús contextuales DBusMenu en la bandeja, tooltips hover,
-  lockscreen (ext-session-lock + PAM), más popups (volumen, red, bluetooth).
+- [ ] **Ideas futuras** — tooltips hover, lockscreen (ext-session-lock + PAM),
+  más popups (volumen, red, bluetooth).
 
 ## Créditos
 

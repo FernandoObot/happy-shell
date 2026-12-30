@@ -83,6 +83,16 @@ pub enum Action {
     PowerCommand(String),
     /// Close the notification with this id.
     DismissNotification(u32),
+    /// Open the DBusMenu of a tray item, anchored at anchor_x (bar-local px).
+    TrayMenu {
+        service: String,
+        path: String,
+        anchor_x: f32,
+    },
+    /// Enter a submenu by item id (or go back with -1).
+    TrayMenuNavigate(i32),
+    /// Click a DBusMenu item.
+    TrayMenuClick(i32),
     /// Toggle the warm reading / night-light mode.
     ToggleReading,
     /// Scroll the launcher grid by N rows.
@@ -1147,22 +1157,38 @@ fn draw_tray(renderer: &mut Renderer, ctx: &Ctx, start_x: f32, height: f32, hits
                 ctx.cfg.palette.muted,
             );
         }
+        // Items with a DBusMenu open it on click (like waybar); the rest use
+        // the SNI Activate / ContextMenu methods.
+        let (click, right_click) = match &item.menu {
+            Some(menu_path) => {
+                let open = Action::TrayMenu {
+                    service: item.service.clone(),
+                    path: menu_path.clone(),
+                    anchor_x: x + size / 2.0,
+                };
+                (Some(open.clone()), Some(open))
+            }
+            None => (
+                Some(Action::TrayCall {
+                    service: item.service.clone(),
+                    path: item.path.clone(),
+                    method: TrayMethod::Activate,
+                }),
+                Some(Action::TrayCall {
+                    service: item.service.clone(),
+                    path: item.path.clone(),
+                    method: TrayMethod::ContextMenu,
+                }),
+            ),
+        };
         hits.push(Hit {
             x,
             y: 0.0,
             w: size,
             h: height,
             actions: HitActions {
-                click: Some(Action::TrayCall {
-                    service: item.service.clone(),
-                    path: item.path.clone(),
-                    method: TrayMethod::Activate,
-                }),
-                right_click: Some(Action::TrayCall {
-                    service: item.service.clone(),
-                    path: item.path.clone(),
-                    method: TrayMethod::ContextMenu,
-                }),
+                click,
+                right_click,
                 ..Default::default()
             },
         });

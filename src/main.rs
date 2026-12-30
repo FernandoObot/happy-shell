@@ -160,6 +160,7 @@ fn run(config_path: Option<&Path>) -> Result<()> {
 
     // Widget services (audio, network, bluetooth, mpris, tray).
     let (update_tx, update_rx) = channel::channel::<Update>();
+    app.set_update_tx(update_tx.clone());
     let mut refreshers = Vec::new();
     services::audio::spawn(update_tx.clone());
     refreshers.push(services::network::spawn(update_tx.clone()));

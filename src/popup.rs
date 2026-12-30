@@ -9,7 +9,7 @@ use crate::bar::{Action, Hit, HitActions};
 use crate::config::{Config, Palette, Rgba};
 use crate::launcher::{self, AppEntry};
 use crate::render::Renderer;
-use crate::state::NotifView;
+use crate::state::{MenuNode, MenuTree, NotifView};
 
 pub const CALENDAR_W: u32 = 300;
 pub const CALENDAR_H: u32 = 300;
@@ -883,6 +883,184 @@ pub fn draw_toasts(
     hits
 }
 
+// ---------------------------------------------------------------------------
+// Tray DBusMenu popup
+// ---------------------------------------------------------------------------
+
+const MENU_PAD_X: f32 = 10.0;
+const MENU_PAD_Y: f32 = 8.0;
+const MENU_ROW_H: f32 = 30.0;
+const MENU_SEP_H: f32 = 9.0;
+
+/// Current visible item list of a tray menu for the given submenu stack.
+pub fn tray_menu_level<'a>(tree: &'a MenuTree, stack: &[usize]) -> &'a [MenuNode] {
+    let mut items: &[MenuNode] = &tree.root;
+    for &idx in stack {
+        match items.get(idx) {
+            Some(node) if !node.children.is_empty() => items = &node.children,
+            _ => break,
+        }
+    }
+    items
+}
+
+/// Width/height needed to show a tray menu level.
+pub fn tray_menu_size(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    items: &[MenuNode],
+    has_back: bool,
+) -> (u32, u32) {
+    let fs = cfg.bar.font_size;
+    let mut w: f32 = 190.0;
+    let mut h = MENU_PAD_Y * 2.0;
+    if has_back {
+        h += MENU_ROW_H;
+        w = w.max(measure(renderer, cfg, "󰁍 atrás", fs, Weight::NORMAL) + 40.0);
+    }
+    for node in items {
+        if node.separator {
+            h += MENU_SEP_H;
+            continue;
+        }
+        h += MENU_ROW_H;
+        let mut tw = measure(renderer, cfg, &node.label, fs, Weight::NORMAL);
+        if node.icon.is_some() {
+            tw += 24.0;
+        }
+        if node.toggle.is_some() {
+            tw += 18.0;
+        }
+        if node.has_children {
+            tw += 18.0;
+        }
+        w = w.max(tw + MENU_PAD_X * 2.0 + 14.0);
+    }
+    let w = w.ceil().clamp(180.0, 380.0) as u32;
+    let h = h.ceil().max(24.0) as u32;
+    (w, h)
+}
+
+pub fn draw_tray_menu(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    items: &[MenuNode],
+    has_back: bool,
+    w: u32,
+    h: u32,
+) -> Vec<Hit> {
+    let (wf, hf) = (w as f32, h as f32);
+    let pal = &cfg.palette;
+    let fs = cfg.bar.font_size;
+    let mut hits = Vec::new();
+    draw_card(renderer, cfg, 0.0, 0.0, wf, hf, cfg.bar.radius);
+
+    let mut y = MENU_PAD_Y;
+    if has_back {
+        let cy = y + MENU_ROW_H / 2.0;
+        text(
+            renderer,
+            cfg,
+            MENU_PAD_X,
+            cy,
+            "󰁍",
+            fs,
+            Weight::NORMAL,
+            pal.accent,
+        );
+        text(
+            renderer,
+            cfg,
+            MENU_PAD_X + 22.0,
+            cy,
+            "atrás",
+            fs,
+            Weight::NORMAL,
+            pal.muted,
+        );
+        hits.push(Hit {
+            x: 4.0,
+            y,
+            w: wf - 8.0,
+            h: MENU_ROW_H,
+            actions: HitActions {
+                click: Some(Action::TrayMenuNavigate(-1)),
+                ..Default::default()
+            },
+        });
+        y += MENU_ROW_H;
+    }
+
+    for node in items {
+        if node.separator {
+            let sy = (y + MENU_SEP_H / 2.0).round();
+            renderer.fill_rect(MENU_PAD_X, sy, wf - MENU_PAD_X * 2.0, 1.0, pal.border);
+            y += MENU_SEP_H;
+            continue;
+        }
+        let cy = y + MENU_ROW_H / 2.0;
+        let mut tx = MENU_PAD_X;
+        if let Some(icon) = &node.icon {
+            renderer.draw_pixmap(icon, tx as i32, (cy - 8.0).round() as i32);
+            tx += 24.0;
+        }
+        if let Some(checked) = node.toggle {
+            if checked {
+                renderer.fill_round_rect(tx + 1.0, cy - 5.0, 10.0, 10.0, 2.0, pal.accent);
+            } else {
+                renderer.stroke_round_rect(tx + 1.0, cy - 5.0, 10.0, 10.0, 2.0, 1.0, pal.muted);
+            }
+            tx += 18.0;
+        }
+        let label_color = if node.enabled { pal.fg } else { pal.muted };
+        let arrow_space = if node.has_children { 18.0 } else { 0.0 };
+        let avail = (wf - tx - MENU_PAD_X - arrow_space).max(20.0);
+        let label = truncate_to_width(renderer, cfg, &node.label, fs, Weight::NORMAL, avail);
+        text(
+            renderer,
+            cfg,
+            tx,
+            cy,
+            &label,
+            fs,
+            Weight::NORMAL,
+            label_color,
+        );
+        if node.has_children {
+            let arrow_x = wf - MENU_PAD_X - 10.0;
+            text(
+                renderer,
+                cfg,
+                arrow_x,
+                cy,
+                "󰁔",
+                fs,
+                Weight::NORMAL,
+                if node.enabled { pal.muted } else { pal.faint },
+            );
+        }
+        if node.enabled && (!node.label.is_empty() || node.has_children) {
+            let action = if node.has_children {
+                Action::TrayMenuNavigate(node.id)
+            } else {
+                Action::TrayMenuClick(node.id)
+            };
+            hits.push(Hit {
+                x: 4.0,
+                y,
+                w: wf - 8.0,
+                h: MENU_ROW_H,
+                actions: HitActions {
+                    click: Some(action),
+                    ..Default::default()
+                },
+            });
+        }
+        y += MENU_ROW_H;
+    }
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,6 +1206,97 @@ mod tests {
         state.selected = 59;
         launcher_clamp(&mut state, 60, LAUNCHER_W, LAUNCHER_H);
         assert_eq!(state.scroll, 12 - rows);
+    }
+
+    fn sample_menu() -> MenuTree {
+        let leaf = |id: i32, label: &str, enabled: bool| MenuNode {
+            id,
+            label: label.into(),
+            enabled,
+            separator: false,
+            has_children: false,
+            toggle: None,
+            icon: None,
+            children: vec![],
+        };
+        let mut sub = leaf(20, "Desconectar", true);
+        sub.children = vec![];
+        let parent = MenuNode {
+            id: 10,
+            label: "Wifi".into(),
+            enabled: true,
+            separator: false,
+            has_children: true,
+            toggle: None,
+            icon: None,
+            children: vec![leaf(21, "Desconectar", true), leaf(22, "Info", false)],
+        };
+        MenuTree {
+            service: ":1.5".into(),
+            path: "/Menu".into(),
+            root: vec![
+                leaf(1, "Cabecera", false),
+                MenuNode {
+                    id: 2,
+                    label: String::new(),
+                    enabled: true,
+                    separator: true,
+                    has_children: false,
+                    toggle: None,
+                    icon: None,
+                    children: vec![],
+                },
+                parent,
+                leaf(3, "Salir", true),
+            ],
+        }
+    }
+
+    #[test]
+    fn tray_menu_navigates_submenus_and_clicks() {
+        let cfg = Config::default();
+        let mut r = renderer(&cfg);
+        let tree = sample_menu();
+        let root = tray_menu_level(&tree, &[]);
+        let (w, h) = tray_menu_size(&mut r, &cfg, root, false);
+        r.resize(w, h);
+        let hits = draw_tray_menu(&mut r, &cfg, root, false, w, h);
+        // Disabled header has no hit; separator neither; parent navigates; leaf clicks.
+        assert!(
+            hits.iter()
+                .any(|x| matches!(x.actions.click, Some(Action::TrayMenuNavigate(10))))
+        );
+        assert!(
+            hits.iter()
+                .any(|x| matches!(x.actions.click, Some(Action::TrayMenuClick(3))))
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|x| matches!(x.actions.click, Some(Action::TrayMenuClick(1))))
+        );
+        assert_eq!(hits.len(), 2);
+
+        // Enter the submenu: the second child is disabled, so only one click hit + back.
+        let sub = tray_menu_level(&tree, &[2]);
+        assert_eq!(sub.len(), 2);
+        let (w2, h2) = tray_menu_size(&mut r, &cfg, sub, true);
+        r.resize(w2, h2);
+        let hits = draw_tray_menu(&mut r, &cfg, sub, true, w2, h2);
+        assert!(
+            hits.iter()
+                .any(|x| matches!(x.actions.click, Some(Action::TrayMenuNavigate(-1))))
+        );
+        assert!(
+            hits.iter()
+                .any(|x| matches!(x.actions.click, Some(Action::TrayMenuClick(21))))
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|x| matches!(x.actions.click, Some(Action::TrayMenuClick(22))))
+        );
+        assert_eq!(hits.len(), 2);
     }
 
     #[test]

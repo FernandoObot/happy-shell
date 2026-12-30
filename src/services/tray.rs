@@ -12,7 +12,7 @@ use zbus::proxy::{Builder as ProxyBuilder, CacheProperties};
 use zbus::{Connection, Proxy};
 
 use crate::icons;
-use crate::state::{TrayItem, Update};
+use crate::state::{MenuNode, MenuTree, TrayItem, Update};
 
 const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
@@ -170,6 +170,14 @@ async fn get_string(proxy: &Proxy<'_>, name: &str) -> String {
     proxy.get_property::<String>(name).await.unwrap_or_default()
 }
 
+/// Read an object-path property (e.g. SNI "Menu"); empty when absent.
+async fn get_object_path(proxy: &Proxy<'_>, name: &str) -> String {
+    match proxy.get_property::<zbus::OwnedObjectPath>(name).await {
+        Ok(path) => path.to_string(),
+        Err(_) => String::new(),
+    }
+}
+
 async fn read_registered_items(conn: &Connection) -> Vec<String> {
     let Ok(proxy) = Proxy::new(
         conn,
@@ -196,6 +204,8 @@ struct TrackedItem {
     icon_name: String,
     theme_path: String,
     icon: Option<Arc<Pixmap>>,
+    /// DBusMenu object path (empty when the item has no menu).
+    menu: String,
 }
 
 impl TrackedItem {
@@ -217,6 +227,7 @@ impl TrackedItem {
             }
         }
         let theme_path = get_string(&proxy, "IconThemePath").await;
+        let menu = get_object_path(&proxy, "Menu").await;
         let icon = load_icon(&proxy, &icon_name, &theme_path, icon_size).await;
         Some(Self {
             key: key.to_string(),
@@ -227,6 +238,7 @@ impl TrackedItem {
             icon_name,
             theme_path,
             icon,
+            menu,
         })
     }
 
@@ -252,6 +264,7 @@ impl TrackedItem {
                 }
             }
             self.icon = load_icon(&proxy, &self.icon_name, &self.theme_path, icon_size).await;
+            self.menu = get_object_path(&proxy, "Menu").await;
         }
         true
     }
@@ -264,6 +277,7 @@ impl TrackedItem {
             title: self.title.clone(),
             icon_name: self.icon_name.clone(),
             icon: self.icon.clone(),
+            menu: (!self.menu.is_empty()).then(|| self.menu.clone()),
         }
     }
 }
@@ -432,5 +446,302 @@ mod tests {
         let data = [0x80u8, 0x40, 0x20, 0x10];
         let px = pixmap_from_argb(1, 1, &data).unwrap();
         assert_eq!(&px.data()[..4], &[0x40, 0x20, 0x10, 0x80]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DBusMenu (com.canonical.dbusmenu) support for tray items
+// ---------------------------------------------------------------------------
+
+async fn menu_proxy<'a>(conn: &'a Connection, service: &str, path: &str) -> Option<Proxy<'a>> {
+    ProxyBuilder::new(conn)
+        .destination(service.to_string())
+        .path(path.to_string())
+        .interface("com.canonical.dbusmenu")
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .ok()
+}
+
+fn unwrap_variant<'a>(v: &'a zbus::zvariant::Variant<'a>) -> &'a zbus::zvariant::Variant<'a> {
+    match v {
+        zbus::zvariant::Variant::Variant(inner) => inner.as_ref(),
+        other => other,
+    }
+}
+
+/// Strip DBusMenu mnemonic underscores: "_File" -> "File", "__" -> "_".
+fn unescape_mnemonic(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '_' {
+            match chars.peek().copied() {
+                Some('_') => {
+                    chars.next();
+                    out.push('_');
+                }
+                Some(_) => {
+                    // The next character is the mnemonic key; keep it without "_".
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                }
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_layout(v: &zbus::Variant<'_>) -> Option<MenuNode> {
+    // Elements of the "av" children array are wrapped in variants.
+    match unwrap_variant(v) {
+        zbus::Variant::Structure(st) => parse_layout_st(st),
+        _ => None,
+    }
+}
+
+fn parse_layout_st(st: &zbus::Structure<'_>) -> Option<MenuNode> {
+    use zbus::Variant;
+    let fields = st.fields();
+    if fields.len() < 3 {
+        return None;
+    }
+    let (Variant::I32(id), Variant::Dict(props), Variant::Array(children)) =
+        (&fields[0], &fields[1], &fields[2])
+    else {
+        return None;
+    };
+
+    let mut label = String::new();
+    let mut enabled = true;
+    let mut visible = true;
+    let mut separator = false;
+    let mut toggle: Option<bool> = None;
+    let mut icon: Option<Arc<Pixmap>> = None;
+    let mut is_toggle = false;
+
+    for (k, raw) in props.iter() {
+        let Variant::Str(key) = k else { continue };
+        let key = key.as_str();
+        let val = unwrap_variant(raw);
+        match key {
+            "label" => {
+                if let Variant::Str(s) = val {
+                    label = unescape_mnemonic(s.as_str());
+                }
+            }
+            "enabled" => {
+                if let Variant::Bool(b) = val {
+                    enabled = *b;
+                }
+            }
+            "visible" => {
+                if let Variant::Bool(b) = val {
+                    visible = *b;
+                }
+            }
+            "type" => {
+                if let Variant::Str(s) = val {
+                    separator = s.as_str() == "separator";
+                }
+            }
+            "toggle-type" => {
+                if let Variant::Str(s) = val {
+                    is_toggle = !s.as_str().is_empty();
+                }
+            }
+            "toggle-state" => {
+                if let Variant::I32(t) = val {
+                    toggle = Some(*t != 0);
+                }
+            }
+            "icon-data" => {
+                if let Variant::Array(arr) = val {
+                    let bytes: Vec<u8> = arr
+                        .inner()
+                        .iter()
+                        .filter_map(|e| match e {
+                            Variant::U8(b) => Some(*b),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Ok(px) = Pixmap::decode_png(&bytes) {
+                        icon = Some(Arc::new(icons::scale_pixmap(&px, 16)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !visible {
+        return None;
+    }
+    if is_toggle && toggle.is_none() {
+        toggle = Some(false);
+    }
+    let kids: Vec<MenuNode> = children.inner().iter().filter_map(parse_layout).collect();
+    let has_children = kids.iter().any(|k| !k.separator) && !separator;
+    Some(MenuNode {
+        id: *id,
+        label,
+        enabled,
+        separator,
+        has_children,
+        toggle,
+        icon,
+        children: kids,
+    })
+}
+
+async fn fetch_menu(service: &str, path: &str) -> zbus::Result<MenuTree> {
+    let conn = zbus::connection::Builder::session()
+        .method_timeout(Duration::from_millis(800))
+        .build()
+        .await?;
+    let Some(proxy) = menu_proxy(&conn, service, path).await else {
+        return Err(zbus::Error::Failure("cannot create menu proxy".into()));
+    };
+    // Let the app populate dynamic items before asking for the layout.
+    let _ = proxy.call_method("AboutToShow", &(0i32,)).await;
+    let reply = proxy
+        .call_method("GetLayout", &(0i32, -1i32, Vec::<String>::new()))
+        .await?;
+    // The whole body is (revision, layout_structure); deserialize it dynamically.
+    let body: zbus::OwnedStructure = reply.body().deserialize()?;
+    let fields = body.0.fields();
+    let Some(zbus::Variant::Structure(layout)) = fields.get(1) else {
+        return Err(zbus::Error::Failure("unexpected GetLayout reply".into()));
+    };
+    let root = parse_layout_st(layout)
+        .map(|n| n.children)
+        .unwrap_or_default();
+    Ok(MenuTree {
+        service: service.to_string(),
+        path: path.to_string(),
+        root,
+    })
+}
+
+/// Fetch a tray item's DBusMenu in the background and send it to the UI thread.
+pub fn spawn_fetch_menu(service: String, path: String, tx: Sender<Update>) {
+    let _ = thread::Builder::new()
+        .name("tray-menu".into())
+        .spawn(move || match zbus::block_on(fetch_menu(&service, &path)) {
+            Ok(tree) => {
+                let _ = tx.send(Update::TrayMenu(Box::new(tree)));
+            }
+            Err(err) => eprintln!("happy-shell: tray menu: {err}"),
+        });
+}
+
+/// Send the DBusMenu "clicked" event for an item.
+pub fn menu_event(service: String, path: String, item_id: i32) {
+    let _ = thread::Builder::new()
+        .name("tray-menu-event".into())
+        .spawn(move || {
+            let result = zbus::block_on(async {
+                let conn = zbus::connection::Builder::session()
+                    .method_timeout(Duration::from_millis(800))
+                    .build()
+                    .await?;
+                let Some(proxy) = menu_proxy(&conn, &service, &path).await else {
+                    return Ok(());
+                };
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as u32)
+                    .unwrap_or(0);
+                proxy
+                    .call_method(
+                        "Event",
+                        &(item_id, "clicked", zbus::Variant::I32(0), timestamp),
+                    )
+                    .await?;
+                Ok::<(), zbus::Error>(())
+            });
+            if let Err(err) = result {
+                eprintln!("happy-shell: tray menu event failed: {err}");
+            }
+        });
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    #[test]
+    fn mnemonics_are_unescaped() {
+        assert_eq!(unescape_mnemonic("_Archivo"), "Archivo");
+        assert_eq!(unescape_mnemonic("A__b_c"), "A_bc");
+        assert_eq!(unescape_mnemonic("Red cableada"), "Red cableada");
+        assert_eq!(unescape_mnemonic("trailing_"), "trailing");
+    }
+}
+
+#[cfg(test)]
+mod live_menu_tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn fetches_first_tray_menu_from_session_bus() {
+        let tree = zbus::block_on(async {
+            let conn = zbus::connection::Builder::session()
+                .method_timeout(Duration::from_millis(800))
+                .build()
+                .await
+                .unwrap();
+            let watcher: Proxy = ProxyBuilder::new(&conn)
+                .destination("org.kde.StatusNotifierWatcher")
+                .path("/StatusNotifierWatcher")
+                .interface("org.kde.StatusNotifierWatcher")
+                .cache_properties(CacheProperties::No)
+                .build()
+                .await
+                .unwrap();
+            let items: Vec<String> = watcher
+                .get_property("RegisteredStatusNotifierItems")
+                .await
+                .unwrap();
+            eprintln!("items: {items:?}");
+            let mut found = None;
+            for item in items {
+                let (svc, path) = split_item(&item);
+                let Some(ip) = item_proxy(&conn, svc, path).await else {
+                    continue;
+                };
+                let menu = get_object_path(&ip, "Menu").await;
+                if menu.is_empty() {
+                    continue;
+                }
+                found = Some(fetch_menu(svc, &menu).await.unwrap());
+                break;
+            }
+            found.expect("no tray item with a menu")
+        });
+        eprintln!(
+            "service={} path={} root items={}",
+            tree.service,
+            tree.path,
+            tree.root.len()
+        );
+        for n in &tree.root {
+            eprintln!(
+                "  id={} label={:?} enabled={} sep={} kids={} toggle={:?} icon={}",
+                n.id,
+                n.label,
+                n.enabled,
+                n.separator,
+                n.children.len(),
+                n.toggle,
+                n.icon.is_some()
+            );
+        }
+        assert!(!tree.root.is_empty());
     }
 }

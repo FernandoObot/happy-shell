@@ -85,6 +85,8 @@ pub struct TrayItem {
     pub title: String,
     pub icon_name: String,
     pub icon: Option<Arc<Pixmap>>,
+    /// DBusMenu object path exported by the item, if any.
+    pub menu: Option<String>,
 }
 
 impl PartialEq for TrayItem {
@@ -92,6 +94,7 @@ impl PartialEq for TrayItem {
         self.key == other.key
             && self.title == other.title
             && self.icon_name == other.icon_name
+            && self.menu == other.menu
             && match (&self.icon, &other.icon) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -117,6 +120,27 @@ impl ReadingMode {
             ReadingMode::Mono => ReadingMode::Off,
         }
     }
+}
+
+/// One entry of a StatusNotifierItem DBusMenu (com.canonical.dbusmenu).
+#[derive(Debug, Clone)]
+pub struct MenuNode {
+    pub id: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub separator: bool,
+    pub has_children: bool,
+    pub toggle: Option<bool>,
+    pub icon: Option<Arc<Pixmap>>,
+    pub children: Vec<MenuNode>,
+}
+
+/// Fetched DBusMenu tree of a tray item.
+#[derive(Debug, Clone)]
+pub struct MenuTree {
+    pub service: String,
+    pub path: String,
+    pub root: Vec<MenuNode>,
 }
 
 /// A notification shown as a toast (also used for the notifications history).
@@ -152,7 +176,7 @@ impl Widgets {
             Update::Mpris(v) => replace(&mut self.mpris, v),
             Update::Tray(v) => replace(&mut self.tray, v),
             Update::Notifications(v) => replace(&mut self.notifications, v),
-            Update::AppIcons(_) => false,
+            Update::AppIcons(_) | Update::TrayMenu(_) => false,
         }
     }
 }
@@ -177,4 +201,6 @@ pub enum Update {
     Notifications(Vec<NotifView>),
     /// Preloaded launcher icons: (Icon= value, 48px pixmap or None).
     AppIcons(Vec<(String, Option<Arc<Pixmap>>)>),
+    /// Fetched DBusMenu of a tray item, ready to be shown.
+    TrayMenu(Box<MenuTree>),
 }

@@ -52,7 +52,7 @@ use crate::niri::{self, NiriState};
 use crate::popup::{self, CalendarState, LauncherState, PowerState};
 use crate::render::Renderer;
 use crate::services::{self, sys};
-use crate::state::{ReadingMode, Update, Widgets};
+use crate::state::{MenuTree, ReadingMode, Update, Widgets};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -91,10 +91,22 @@ struct MonoSurface {
     _buffer: Option<(SlotPool, Buffer)>,
 }
 
+/// State of the tray context menu popup (DBusMenu).
+struct TrayMenuState {
+    tree: MenuTree,
+    /// Indices path into the tree (empty = root level).
+    stack: Vec<usize>,
+    /// Screen x of the clicked tray icon centre.
+    screen_x: i32,
+    /// Desired screen y of the menu's top edge.
+    top: i32,
+}
+
 enum PopupKind {
     Calendar(CalendarState),
     Launcher(LauncherState),
     Power(PowerState),
+    TrayMenu(TrayMenuState),
 }
 
 struct Popup {
@@ -107,6 +119,7 @@ enum KeyOp {
     Close,
     LaunchSelected,
     PowerSelected,
+    TrayMenuBack,
 }
 
 /// Wayland client state shared by every surface.
@@ -140,6 +153,10 @@ pub struct App {
     gamma_disabled: bool,
     /// Black & white mode overlays, one per output.
     mono_surfaces: Vec<MonoSurface>,
+    /// Screen x for a tray menu being fetched asynchronously.
+    pending_tray_menu_anchor: Option<i32>,
+    /// Channel to the UI update queue (used to receive fetched tray menus).
+    update_tx: Option<calloop::channel::Sender<Update>>,
     dirty: bool,
     pub exit: bool,
 
@@ -191,6 +208,8 @@ impl App {
             gamma_controls: Vec::new(),
             gamma_disabled: false,
             mono_surfaces: Vec::new(),
+            pending_tray_menu_anchor: None,
+            update_tx: None,
             dirty: false,
             exit: false,
             config,
@@ -226,6 +245,11 @@ impl App {
                     self.dirty = true;
                 }
             }
+            Update::TrayMenu(tree) => {
+                if let Some(screen_x) = self.pending_tray_menu_anchor.take() {
+                    self.open_tray_menu(*tree, screen_x);
+                }
+            }
             other => {
                 let is_notifications = matches!(other, Update::Notifications(_));
                 if self.widgets.apply(other) {
@@ -240,6 +264,10 @@ impl App {
 
     pub fn set_refreshers(&mut self, refreshers: Vec<std::sync::mpsc::Sender<()>>) {
         self.refreshers = refreshers;
+    }
+
+    pub fn set_update_tx(&mut self, tx: calloop::channel::Sender<Update>) {
+        self.update_tx = Some(tx);
     }
 
     fn refresh_services(&self) {
@@ -536,6 +564,103 @@ impl App {
         run_detached(&cmd);
     }
 
+    fn output_for_pointer(&self) -> Option<wl_output::WlOutput> {
+        if let Some(active) = &self.active_output {
+            if self.output_state.outputs().any(|o| &o == active) {
+                return Some(active.clone());
+            }
+        }
+        self.focused_or_first_output()
+    }
+
+    /// Open the fetched DBusMenu as a popup under the tray icon.
+    fn open_tray_menu(&mut self, tree: MenuTree, screen_x: i32) {
+        self.close_popup();
+        let Some(output) = self.output_for_pointer() else {
+            return;
+        };
+        let (out_w, out_h) = self.output_size(&output);
+        let bar = &self.config.bar;
+        let top = bar.margin_top as i32 + bar.height as i32 + 8;
+        let items = popup::tray_menu_level(&tree, &[]);
+        let (w, h) = popup::tray_menu_size(&mut self.renderer, &self.config, items, false);
+        let margin_sides = bar.margin_sides as i32;
+        let left = (screen_x - w as i32 / 2).clamp(
+            margin_sides,
+            (out_w - margin_sides - w as i32).max(margin_sides),
+        );
+        let bottom = (out_h - top - h as i32).max(0);
+        if let Some(surface) = self.create_overlay(
+            &output,
+            Anchor::BOTTOM | Anchor::LEFT,
+            w,
+            h,
+            (0, 0, bottom, left),
+            KeyboardInteractivity::Exclusive,
+            "happy-shell-menu",
+        ) {
+            self.popup = Some(Popup {
+                surface,
+                kind: PopupKind::TrayMenu(TrayMenuState {
+                    tree,
+                    stack: Vec::new(),
+                    screen_x,
+                    top,
+                }),
+            });
+            self.dirty = true;
+        }
+    }
+
+    /// Enter a tray submenu (id >= 0) or go back to the parent level (id < 0).
+    fn tray_menu_navigate(&mut self, id: i32) {
+        let Some(Popup {
+            surface,
+            kind: PopupKind::TrayMenu(state),
+        }) = self.popup.as_ref()
+        else {
+            return;
+        };
+        let mut stack = state.stack.clone();
+        if id >= 0 {
+            let items = popup::tray_menu_level(&state.tree, &stack);
+            match items.iter().position(|n| n.id == id && n.has_children) {
+                Some(idx) => stack.push(idx),
+                None => return,
+            }
+        } else if stack.pop().is_none() {
+            return;
+        }
+        let tree = state.tree.clone();
+        let output = surface.output.clone();
+        let (screen_x, top) = (state.screen_x, state.top);
+
+        let items = popup::tray_menu_level(&tree, &stack);
+        let (w, h) =
+            popup::tray_menu_size(&mut self.renderer, &self.config, items, !stack.is_empty());
+        let (out_w, out_h) = self.output_size(&output);
+        let margin_sides = self.config.bar.margin_sides as i32;
+        let left = (screen_x - w as i32 / 2).clamp(
+            margin_sides,
+            (out_w - margin_sides - w as i32).max(margin_sides),
+        );
+        let bottom = (out_h - top - h as i32).max(0);
+
+        if let Some(Popup {
+            surface,
+            kind: PopupKind::TrayMenu(state),
+        }) = self.popup.as_mut()
+        {
+            state.stack = stack;
+            state.tree = tree;
+            surface.layer.set_size(w, h);
+            surface.layer.set_margin(0, 0, bottom, left);
+            surface.layer.commit();
+        }
+        let _ = self.conn.flush();
+        self.dirty = true;
+    }
+
     fn sync_toasts(&mut self) {
         let count = self.widgets.notifications.len().min(popup::MAX_TOASTS);
         if count == 0 {
@@ -674,6 +799,15 @@ impl App {
                     Keysym::Return | Keysym::KP_Enter => op = KeyOp::PowerSelected,
                     _ => {}
                 },
+                PopupKind::TrayMenu(state) => match event.keysym {
+                    Keysym::Escape => op = KeyOp::Close,
+                    Keysym::Left | Keysym::BackSpace => {
+                        if !state.stack.is_empty() {
+                            op = KeyOp::TrayMenuBack;
+                        }
+                    }
+                    _ => {}
+                },
             }
         }
         if matches!(op, KeyOp::None) {
@@ -701,6 +835,7 @@ impl App {
             KeyOp::Close => self.close_popup(),
             KeyOp::LaunchSelected => self.launch_selected(),
             KeyOp::PowerSelected => self.run_power_selected(),
+            KeyOp::TrayMenuBack => self.tray_menu_navigate(-1),
         }
     }
 
@@ -734,6 +869,32 @@ impl App {
             }
             Action::OpenPopup(request) => self.toggle_popup(request),
             Action::ClosePopup => self.close_popup(),
+            Action::TrayMenu {
+                service,
+                path,
+                anchor_x,
+            } => {
+                let screen_x = self.config.bar.margin_sides as i32 + anchor_x.round() as i32;
+                self.pending_tray_menu_anchor = Some(screen_x);
+                if let Some(tx) = &self.update_tx {
+                    services::tray::spawn_fetch_menu(service, path, tx.clone());
+                }
+            }
+            Action::TrayMenuNavigate(id) => self.tray_menu_navigate(id),
+            Action::TrayMenuClick(id) => {
+                if let Some(Popup {
+                    kind: PopupKind::TrayMenu(state),
+                    ..
+                }) = self.popup.as_ref()
+                {
+                    services::tray::menu_event(
+                        state.tree.service.clone(),
+                        state.tree.path.clone(),
+                        id,
+                    );
+                }
+                self.close_popup();
+            }
             Action::CalendarShift(delta) => {
                 if let Some(Popup {
                     kind: PopupKind::Calendar(state),
@@ -971,6 +1132,17 @@ impl App {
                 ),
                 PopupKind::Power(state) => {
                     popup::draw_power(&mut self.renderer, &self.config, state, w, h)
+                }
+                PopupKind::TrayMenu(state) => {
+                    let items = popup::tray_menu_level(&state.tree, &state.stack);
+                    popup::draw_tray_menu(
+                        &mut self.renderer,
+                        &self.config,
+                        items,
+                        !state.stack.is_empty(),
+                        w,
+                        h,
+                    )
                 }
             }
         };
