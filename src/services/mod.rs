@@ -2,6 +2,7 @@ pub mod audio;
 pub mod bluetooth;
 pub mod mpris;
 pub mod network;
+pub mod notifications;
 pub mod sys;
 pub mod tray;
 

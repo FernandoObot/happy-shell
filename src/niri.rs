@@ -111,6 +111,15 @@ pub fn send_action(action: Action) -> bool {
     }
 }
 
+/// Name of the output that currently has focus (used to place popups).
+pub fn focused_output_name() -> Option<String> {
+    let mut socket = Socket::connect().ok()?;
+    match socket.send(Request::FocusedOutput) {
+        Ok(Ok(Response::FocusedOutput(Some(output)))) => Some(output.name),
+        _ => None,
+    }
+}
+
 pub fn focus_workspace(id: u64) {
     send_action(Action::FocusWorkspace {
         reference: WorkspaceReferenceArg::Id(id),

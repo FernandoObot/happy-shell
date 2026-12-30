@@ -100,6 +100,15 @@ impl PartialEq for TrayItem {
     }
 }
 
+/// A notification shown as a toast (also used for the notifications history).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifView {
+    pub id: u32,
+    pub app_name: String,
+    pub summary: String,
+    pub body: String,
+}
+
 /// Everything the bar widgets render from.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Widgets {
@@ -109,6 +118,7 @@ pub struct Widgets {
     pub bluetooth: BluetoothState,
     pub mpris: MprisState,
     pub tray: Vec<TrayItem>,
+    pub notifications: Vec<NotifView>,
 }
 
 impl Widgets {
@@ -120,6 +130,7 @@ impl Widgets {
             Update::Bluetooth(v) => replace(&mut self.bluetooth, v),
             Update::Mpris(v) => replace(&mut self.mpris, v),
             Update::Tray(v) => replace(&mut self.tray, v),
+            Update::Notifications(v) => replace(&mut self.notifications, v),
         }
     }
 }
@@ -141,4 +152,5 @@ pub enum Update {
     Bluetooth(BluetoothState),
     Mpris(MprisState),
     Tray(Vec<TrayItem>),
+    Notifications(Vec<NotifView>),
 }

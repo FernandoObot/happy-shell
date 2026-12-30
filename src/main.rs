@@ -1,7 +1,10 @@
 mod app;
 mod bar;
 mod config;
+mod ipc;
+mod launcher;
 mod niri;
+mod popup;
 mod render;
 mod services;
 mod state;
@@ -40,6 +43,13 @@ fn print_help() {
 
 USAGE:
     happy-shell [OPTIONS]
+    happy-shell <COMMAND>
+
+COMMANDS (sent to the running instance; useful for compositor keybindings):
+    launcher       Toggle the application launcher
+    power          Toggle the power menu
+    calendar       Toggle the calendar popup
+    close          Close any open popup
 
 OPTIONS:
     -c, --config <PATH>    Path to the KDL config file
@@ -53,11 +63,19 @@ otherwise built-in defaults apply.",
     );
 }
 
-fn parse_args() -> Result<Option<PathBuf>> {
+enum Cli {
+    Run(Option<PathBuf>),
+    Command(String),
+}
+
+fn parse_args() -> Result<Cli> {
     let mut config_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "launcher" | "power" | "calendar" | "close" => {
+                return Ok(Cli::Command(arg));
+            }
             "-c" | "--config" => {
                 let path = args.next().context("--config requires a path")?;
                 config_path = Some(PathBuf::from(path));
@@ -81,7 +99,7 @@ fn parse_args() -> Result<Option<PathBuf>> {
             }
         }
     }
-    Ok(config_path)
+    Ok(Cli::Run(config_path))
 }
 
 fn run(config_path: Option<&Path>) -> Result<()> {
@@ -142,6 +160,7 @@ fn run(config_path: Option<&Path>) -> Result<()> {
     refreshers.push(services::bluetooth::spawn(update_tx.clone()));
     refreshers.push(services::mpris::spawn(update_tx.clone()));
     services::tray::spawn(update_tx.clone(), tray_icon_size);
+    services::notifications::spawn(update_tx.clone());
     drop(update_tx);
     app.set_refreshers(refreshers);
     handle
@@ -152,6 +171,17 @@ fn run(config_path: Option<&Path>) -> Result<()> {
             }
         })
         .map_err(|err| anyhow!("failed to insert update channel: {err:?}"))?;
+
+    // Control socket: `happy-shell launcher|power|calendar|close`.
+    let (ipc_tx, ipc_rx) = channel::channel::<String>();
+    ipc::spawn_server(ipc_tx);
+    handle
+        .insert_source(ipc_rx, |event, _, app: &mut App| {
+            if let channel::Event::Msg(cmd) = event {
+                app.on_control(&cmd);
+            }
+        })
+        .map_err(|err| anyhow!("failed to insert ipc channel: {err:?}"))?;
 
     // niri IPC events (workspaces) — only needed when that module is shown.
     if show_workspaces {
@@ -184,15 +214,26 @@ fn run(config_path: Option<&Path>) -> Result<()> {
 }
 
 fn main() {
-    let config_path = match parse_args() {
-        Ok(path) => path,
+    match parse_args() {
+        Ok(Cli::Command(cmd)) => {
+            if ipc::send(&cmd) {
+                std::process::exit(0);
+            }
+            eprintln!(
+                "happy-shell: no running instance found (socket {})",
+                ipc::socket_path().display()
+            );
+            std::process::exit(1);
+        }
+        Ok(Cli::Run(config_path)) => {
+            if let Err(err) = run(config_path.as_deref()) {
+                eprintln!("happy-shell: {err:#}");
+                std::process::exit(1);
+            }
+        }
         Err(err) => {
             eprintln!("happy-shell: {err:#}");
             std::process::exit(2);
         }
-    };
-    if let Err(err) = run(config_path.as_deref()) {
-        eprintln!("happy-shell: {err:#}");
-        std::process::exit(1);
     }
 }

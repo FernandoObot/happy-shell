@@ -41,7 +41,7 @@ bar {
     // Available: cpu, memory, temperature, tray, bluetooth, clock, network,
     // mpris, media-prev, media-play, media-next, volume, microphone,
     // backlight, battery, power, workspaces (optional, off by default).
-    modules-left "cpu" "memory" "temperature" "tray"
+    modules-left "launcher" "cpu" "memory" "temperature" "tray"
     modules-center "bluetooth" "clock" "network"
     modules-right "mpris" "media-prev" "media-play" "media-next" "microphone" "volume" "backlight" "battery" "power"
 
@@ -57,6 +57,11 @@ bar {
 // Precision specs like {used:0.1f} are supported too.
 // {gauge} renders the pixel block meter (segments set by `gauge N`, 0 hides it).
 modules {
+    launcher {
+        format "󰍉"
+        // terminal used for apps with Terminal=true
+        terminal "kitty -e"
+    }
     cpu {
         format "cpu {gauge} {usage}%"
         gauge 6
@@ -154,7 +159,11 @@ modules {
     }
     power {
         format ""
-        // Point this to your power menu (rofi, wlogout, systemctl ...).
-        click "~/.config/waybar/Scripts/power-menu.sh"
+        // click opens the built-in power menu (Apagar / Reiniciar / Suspender / Cerrar sesión).
+        // The commands can be overridden:
+        // shutdown "systemctl poweroff"
+        // reboot "systemctl reboot"
+        // suspend "systemctl suspend"
+        // logout "niri msg action quit -s"
     }
 }

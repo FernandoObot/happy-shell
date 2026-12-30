@@ -8,12 +8,13 @@ use smithay_client_toolkit::{
     output::{OutputHandler, OutputState},
     reexports::client::{
         Connection, QueueHandle,
-        protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+        protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
     },
     shell::{
@@ -26,9 +27,11 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
 
-use crate::bar::{self, Action, Hit, TrayMethod};
+use crate::bar::{self, Action, Hit, PopupRequest, TrayMethod};
 use crate::config::Config;
+use crate::launcher;
 use crate::niri::{self, NiriState};
+use crate::popup::{self, CalendarState, LauncherState, PowerState};
 use crate::render::Renderer;
 use crate::services::{self, sys};
 use crate::state::{Update, Widgets};
@@ -48,7 +51,37 @@ struct BarSurface {
     hits: Vec<Hit>,
 }
 
-/// Wayland client state shared by every bar surface.
+/// Generic overlay layer surface (popups and notification toasts).
+struct OverlaySurface {
+    output: wl_output::WlOutput,
+    layer: LayerSurface,
+    width: u32,
+    height: u32,
+    configured: bool,
+    pool: Option<SlotPool>,
+    pool_width: u32,
+    hits: Vec<Hit>,
+}
+
+enum PopupKind {
+    Calendar(CalendarState),
+    Launcher(LauncherState),
+    Power(PowerState),
+}
+
+struct Popup {
+    surface: OverlaySurface,
+    kind: PopupKind,
+}
+
+enum KeyOp {
+    None,
+    Close,
+    LaunchSelected,
+    PowerSelected,
+}
+
+/// Wayland client state shared by every surface.
 pub struct App {
     conn: Connection,
     qh: QueueHandle<App>,
@@ -61,7 +94,15 @@ pub struct App {
     shm: Shm,
 
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    modifiers: Modifiers,
     bars: Vec<BarSurface>,
+    popup: Option<Popup>,
+    toasts: Option<OverlaySurface>,
+    /// Output where the pointer last interacted (used to place popups).
+    active_output: Option<wl_output::WlOutput>,
+    /// Desktop entries for the launcher, loaded lazily.
+    apps: Option<Vec<launcher::AppEntry>>,
     dirty: bool,
     pub exit: bool,
 
@@ -100,7 +141,13 @@ impl App {
             output_state,
             shm,
             pointer: None,
+            keyboard: None,
+            modifiers: Modifiers::default(),
             bars: Vec::new(),
+            popup: None,
+            toasts: None,
+            active_output: None,
+            apps: None,
             dirty: false,
             exit: false,
             config,
@@ -121,7 +168,11 @@ impl App {
 
     /// Merge a widget update coming from a service thread.
     pub fn apply_update(&mut self, update: Update) {
+        let is_notifications = matches!(update, Update::Notifications(_));
         if self.widgets.apply(update) {
+            if is_notifications {
+                self.sync_toasts();
+            }
             self.dirty = true;
         }
     }
@@ -150,11 +201,50 @@ impl App {
         }
     }
 
+    /// Control command from another invocation (`happy-shell launcher`, ...).
+    pub fn on_control(&mut self, cmd: &str) {
+        match cmd.trim() {
+            "launcher" => self.toggle_popup(PopupRequest::Launcher),
+            "power" => self.toggle_popup(PopupRequest::Power),
+            "calendar" => self.toggle_popup(PopupRequest::Calendar),
+            "close" => self.close_popup(),
+            _ => {}
+        }
+        self.redraw_if_dirty();
+    }
+
     fn output_name(&self, output: &wl_output::WlOutput) -> Option<String> {
         self.output_state
             .info(output)
             .and_then(|info| info.name.clone())
             .filter(|name| !name.is_empty())
+    }
+
+    fn output_size(&self, output: &wl_output::WlOutput) -> (i32, i32) {
+        self.output_state
+            .info(output)
+            .and_then(|info| info.logical_size)
+            .unwrap_or((1920, 1080))
+    }
+
+    fn focused_or_first_output(&self) -> Option<wl_output::WlOutput> {
+        // 1. The compositor's focused output (niri), 2. output under the
+        // pointer, 3. first output.
+        if let Some(name) = niri::focused_output_name() {
+            if let Some(out) = self
+                .output_state
+                .outputs()
+                .find(|o| self.output_name(o).as_deref() == Some(name.as_str()))
+            {
+                return Some(out);
+            }
+        }
+        if let Some(active) = &self.active_output {
+            if self.output_state.outputs().any(|o| &o == active) {
+                return Some(active.clone());
+            }
+        }
+        self.output_state.outputs().next()
     }
 
     fn create_bar(&mut self, output: wl_output::WlOutput) -> Option<BarSurface> {
@@ -184,6 +274,44 @@ impl App {
             layer,
             width: 0,
             height: 0,
+            configured: false,
+            pool: None,
+            pool_width: 0,
+            hits: Vec::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_overlay(
+        &mut self,
+        output: &wl_output::WlOutput,
+        anchor: Anchor,
+        width: u32,
+        height: u32,
+        margins: (i32, i32, i32, i32),
+        keyboard: KeyboardInteractivity,
+        namespace: &'static str,
+    ) -> Option<OverlaySurface> {
+        let surface = self.compositor_state.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Overlay,
+            Some(namespace),
+            Some(output),
+        );
+        layer.set_anchor(anchor);
+        layer.set_size(width, height);
+        layer.set_margin(margins.0, margins.1, margins.2, margins.3);
+        layer.set_keyboard_interactivity(keyboard);
+        layer.set_exclusive_zone(0);
+        // Initial commit without a buffer so the compositor sends configure.
+        layer.commit();
+        Some(OverlaySurface {
+            output: output.clone(),
+            layer,
+            width,
+            height,
             configured: false,
             pool: None,
             pool_width: 0,
@@ -222,6 +350,261 @@ impl App {
         if w > 0 { w as u32 } else { 800 }
     }
 
+    // -----------------------------------------------------------------------
+    // Popups
+    // -----------------------------------------------------------------------
+
+    fn toggle_popup(&mut self, request: PopupRequest) {
+        let same = match (&self.popup, request) {
+            (Some(p), PopupRequest::Calendar) => matches!(p.kind, PopupKind::Calendar(_)),
+            (Some(p), PopupRequest::Launcher) => matches!(p.kind, PopupKind::Launcher(_)),
+            (Some(p), PopupRequest::Power) => matches!(p.kind, PopupKind::Power(_)),
+            _ => false,
+        };
+        if same {
+            self.close_popup();
+            return;
+        }
+        self.close_popup();
+        let Some(output) = self.focused_or_first_output() else {
+            return;
+        };
+        let (out_w, out_h) = self.output_size(&output);
+        let bar = &self.config.bar;
+        let (w, h, top, left) = match request {
+            PopupRequest::Calendar => (
+                popup::CALENDAR_W,
+                popup::CALENDAR_H,
+                bar.margin_top as i32 + bar.height as i32 + 8,
+                (out_w - popup::CALENDAR_W as i32) / 2,
+            ),
+            PopupRequest::Launcher => (
+                popup::LAUNCHER_W,
+                popup::LAUNCHER_H,
+                ((out_h as f32) * 0.16) as i32,
+                (out_w - popup::LAUNCHER_W as i32) / 2,
+            ),
+            PopupRequest::Power => (
+                popup::POWER_W,
+                popup::POWER_H,
+                (out_h - popup::POWER_H as i32) / 2,
+                (out_w - popup::POWER_W as i32) / 2,
+            ),
+        };
+        // Anchor to the bottom edge: niri offsets top-anchored overlay surfaces
+        // by the bar's exclusive zone, bottom-anchored ones stay exactly where
+        // the bottom margin puts them.
+        let bottom = (out_h - top - h as i32).max(0);
+        let kind = match request {
+            PopupRequest::Calendar => PopupKind::Calendar(CalendarState::new()),
+            PopupRequest::Launcher => PopupKind::Launcher(LauncherState::new()),
+            PopupRequest::Power => PopupKind::Power(PowerState::new()),
+        };
+        if let Some(surface) = self.create_overlay(
+            &output,
+            Anchor::BOTTOM | Anchor::LEFT,
+            w,
+            h,
+            (0, 0, bottom, left.max(0)),
+            KeyboardInteractivity::Exclusive,
+            "happy-shell-popup",
+        ) {
+            self.popup = Some(Popup { surface, kind });
+            self.dirty = true;
+        }
+    }
+
+    fn close_popup(&mut self) {
+        if self.popup.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    fn launch_selected(&mut self) {
+        let Some((query, selected)) = (match self.popup.as_ref() {
+            Some(Popup {
+                kind: PopupKind::Launcher(state),
+                ..
+            }) => Some((state.query.clone(), state.selected)),
+            _ => None,
+        }) else {
+            return;
+        };
+        if self.apps.is_none() {
+            self.apps = Some(launcher::load_apps());
+        }
+        let terminal = self.config.widget("launcher").s_or("terminal", "kitty -e");
+        let launched = {
+            let apps = self.apps.as_deref().unwrap_or(&[]);
+            let results = launcher::filter(apps, &query);
+            match results.get(selected.min(results.len().saturating_sub(1))) {
+                Some(app) => launcher::launch(app, &terminal),
+                None => false,
+            }
+        };
+        if launched {
+            self.close_popup();
+        }
+    }
+
+    fn run_power_selected(&mut self) {
+        let selected = match self.popup.as_ref() {
+            Some(Popup {
+                kind: PopupKind::Power(state),
+                ..
+            }) => state.selected,
+            _ => return,
+        };
+        let item = &popup::POWER_ITEMS[selected.min(popup::POWER_ITEMS.len() - 1)];
+        let cmd = popup::power_command(&self.config, item.key);
+        self.close_popup();
+        run_detached(&cmd);
+    }
+
+    fn sync_toasts(&mut self) {
+        let count = self.widgets.notifications.len().min(popup::MAX_TOASTS);
+        if count == 0 {
+            if self.toasts.take().is_some() {
+                self.dirty = true;
+            }
+            return;
+        }
+        let height = popup::toasts_height(count);
+        let bar = &self.config.bar;
+        let top = bar.margin_top as i32 + bar.height as i32 + 8;
+        let right = bar.margin_sides as i32;
+        if self.toasts.is_some() {
+            let out_h = self
+                .toasts
+                .as_ref()
+                .map(|t| self.output_size(&t.output).1)
+                .unwrap_or(0);
+            let t = self.toasts.as_mut().unwrap();
+            if t.width != popup::TOAST_W || t.height != height {
+                let bottom = (out_h - top - height as i32).max(0);
+                t.layer.set_size(popup::TOAST_W, height);
+                t.layer.set_margin(0, right, bottom, 0);
+                t.layer.commit();
+            }
+            self.dirty = true;
+            return;
+        }
+        let Some(output) = self.focused_or_first_output() else {
+            return;
+        };
+        let (_, out_h) = self.output_size(&output);
+        let bottom = (out_h - top - height as i32).max(0);
+        if let Some(surface) = self.create_overlay(
+            &output,
+            Anchor::BOTTOM | Anchor::RIGHT,
+            popup::TOAST_W,
+            height,
+            (0, right, bottom, 0),
+            KeyboardInteractivity::None,
+            "happy-shell-toasts",
+        ) {
+            self.toasts = Some(surface);
+            self.dirty = true;
+        }
+    }
+
+    fn on_key(&mut self, event: KeyEvent) {
+        let mut op = KeyOp::None;
+        let mut changed = false;
+        if let Some(popup) = self.popup.as_mut() {
+            match &mut popup.kind {
+                PopupKind::Calendar(state) => match event.keysym {
+                    Keysym::Escape => op = KeyOp::Close,
+                    Keysym::Left => {
+                        state.month_offset -= 1;
+                        changed = true;
+                    }
+                    Keysym::Right => {
+                        state.month_offset += 1;
+                        changed = true;
+                    }
+                    _ => {}
+                },
+                PopupKind::Launcher(state) => {
+                    let ctrl_alt = self.modifiers.ctrl || self.modifiers.alt || self.modifiers.logo;
+                    match event.keysym {
+                        Keysym::Escape => op = KeyOp::Close,
+                        Keysym::Return | Keysym::KP_Enter => op = KeyOp::LaunchSelected,
+                        Keysym::Up => {
+                            state.selected = state.selected.saturating_sub(1);
+                            changed = true;
+                        }
+                        Keysym::Down => {
+                            state.selected = state.selected.saturating_add(1);
+                            changed = true;
+                        }
+                        Keysym::BackSpace => {
+                            if state.query.pop().is_some() {
+                                state.selected = 0;
+                                changed = true;
+                            }
+                        }
+                        _ if !ctrl_alt => {
+                            if let Some(text) = &event.utf8 {
+                                let printable: String =
+                                    text.chars().filter(|c| !c.is_control()).collect();
+                                if !printable.is_empty() {
+                                    state.query.push_str(&printable);
+                                    state.selected = 0;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                PopupKind::Power(state) => match event.keysym {
+                    Keysym::Escape => op = KeyOp::Close,
+                    Keysym::Up => {
+                        state.selected = state.selected.saturating_sub(1);
+                        changed = true;
+                    }
+                    Keysym::Down => {
+                        state.selected = (state.selected + 1).min(popup::POWER_ITEMS.len() - 1);
+                        changed = true;
+                    }
+                    Keysym::Return | Keysym::KP_Enter => op = KeyOp::PowerSelected,
+                    _ => {}
+                },
+            }
+        }
+        if matches!(op, KeyOp::None) {
+            if let Some(popup) = self.popup.as_mut() {
+                if let PopupKind::Launcher(state) = &mut popup.kind {
+                    let count = self
+                        .apps
+                        .as_deref()
+                        .map(|apps| launcher::filter(apps, &state.query).len())
+                        .unwrap_or(0);
+                    if count == 0 {
+                        state.selected = 0;
+                    } else if state.selected >= count {
+                        state.selected = count - 1;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+        match op {
+            KeyOp::None => {}
+            KeyOp::Close => self.close_popup(),
+            KeyOp::LaunchSelected => self.launch_selected(),
+            KeyOp::PowerSelected => self.run_power_selected(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Actions
+    // -----------------------------------------------------------------------
+
     fn handle_action(&mut self, action: Action) {
         match action {
             Action::FocusWorkspace(id) => niri::focus_workspace(id),
@@ -246,10 +629,46 @@ impl App {
                 };
                 services::tray::call(service, path, name);
             }
+            Action::OpenPopup(request) => self.toggle_popup(request),
+            Action::ClosePopup => self.close_popup(),
+            Action::CalendarShift(delta) => {
+                if let Some(Popup {
+                    kind: PopupKind::Calendar(state),
+                    ..
+                }) = self.popup.as_mut()
+                {
+                    state.month_offset += delta;
+                    self.dirty = true;
+                }
+            }
+            Action::LauncherLaunch(id) => {
+                let terminal = self.config.widget("launcher").s_or("terminal", "kitty -e");
+                if self.apps.is_none() {
+                    self.apps = Some(launcher::load_apps());
+                }
+                let launched = self
+                    .apps
+                    .as_deref()
+                    .and_then(|apps| apps.iter().find(|a| a.id == id))
+                    .map(|app| launcher::launch(app, &terminal))
+                    .unwrap_or(false);
+                if launched {
+                    self.close_popup();
+                }
+            }
+            Action::PowerCommand(cmd) => {
+                self.close_popup();
+                run_detached(&cmd);
+            }
+            Action::DismissNotification(id) => services::notifications::close(id),
         }
     }
 
-    /// Render and commit new frames for all dirty bar surfaces.
+    // -----------------------------------------------------------------------
+    // Drawing
+    // -----------------------------------------------------------------------
+
+    /// Render and commit new frames for all dirty surfaces.
     pub fn redraw_if_dirty(&mut self) {
         if !self.dirty {
             return;
@@ -260,9 +679,84 @@ impl App {
                 all_ok = false;
             }
         }
+        if !self.draw_popup() {
+            all_ok = false;
+        }
+        if !self.draw_toasts() {
+            all_ok = false;
+        }
         if all_ok {
             self.dirty = false;
         }
+    }
+
+    fn draw_popup(&mut self) -> bool {
+        let Some(popup) = self.popup.as_ref() else {
+            return true;
+        };
+        if !popup.surface.configured {
+            return true;
+        }
+        let (w, h) = (popup.surface.width, popup.surface.height);
+        if w == 0 || h == 0 {
+            return true;
+        }
+        if matches!(popup.kind, PopupKind::Launcher(_)) && self.apps.is_none() {
+            self.apps = Some(launcher::load_apps());
+        }
+        self.renderer.resize(w, h);
+        let hits = {
+            let popup = self.popup.as_ref().unwrap();
+            match &popup.kind {
+                PopupKind::Calendar(state) => {
+                    popup::draw_calendar(&mut self.renderer, &self.config, state, w, h)
+                }
+                PopupKind::Launcher(state) => popup::draw_launcher(
+                    &mut self.renderer,
+                    &self.config,
+                    state,
+                    self.apps.as_deref().unwrap_or(&[]),
+                    w,
+                    h,
+                ),
+                PopupKind::Power(state) => {
+                    popup::draw_power(&mut self.renderer, &self.config, state, w, h)
+                }
+            }
+        };
+        let popup = self.popup.as_mut().unwrap();
+        popup.surface.hits = hits;
+        commit_overlay(
+            &mut popup.surface,
+            &self.renderer,
+            &self.shm,
+            &self.conn,
+            &mut self.exit,
+        )
+    }
+
+    fn draw_toasts(&mut self) -> bool {
+        let Some(t) = self.toasts.as_ref() else {
+            return true;
+        };
+        if !t.configured {
+            return true;
+        }
+        let (w, h) = (t.width, t.height);
+        if w == 0 || h == 0 {
+            return true;
+        }
+        self.renderer.resize(w, h);
+        let hits = popup::draw_toasts(
+            &mut self.renderer,
+            &self.config,
+            &self.widgets.notifications,
+            w,
+            h,
+        );
+        let t = self.toasts.as_mut().unwrap();
+        t.hits = hits;
+        commit_overlay(t, &self.renderer, &self.shm, &self.conn, &mut self.exit)
     }
 
     /// Draw one bar. Returns false when the frame could not be submitted right
@@ -348,14 +842,54 @@ impl App {
     }
 }
 
-impl App {
-    fn find_hit(&self, surface: &wl_surface::WlSurface, x: f32, y: f32) -> Option<&Hit> {
-        let bar = self
-            .bars
-            .iter()
-            .find(|bar| bar.layer.wl_surface() == surface)?;
-        bar.hits.iter().find(|hit| hit.contains(x, y))
+/// Render the renderer's pixmap into an overlay surface's shm buffer and commit.
+fn commit_overlay(
+    surface: &mut OverlaySurface,
+    renderer: &Renderer,
+    shm: &Shm,
+    conn: &Connection,
+    exit: &mut bool,
+) -> bool {
+    let (w, h) = (surface.width, surface.height);
+    if surface.pool.is_none() || surface.pool_width != w {
+        let len = w as usize * h as usize * 4 * 2;
+        match SlotPool::new(len, shm) {
+            Ok(pool) => {
+                surface.pool = Some(pool);
+                surface.pool_width = w;
+            }
+            Err(err) => {
+                eprintln!("happy-shell: overlay pool: {err}");
+                return false;
+            }
+        }
     }
+    let stride = (w * 4) as i32;
+    let Some(pool) = surface.pool.as_mut() else {
+        return false;
+    };
+    let (buffer, canvas) =
+        match pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("happy-shell: overlay buffer: {err}");
+                return false;
+            }
+        };
+    renderer.copy_to_argb(canvas);
+    let wl_surface = surface.layer.wl_surface();
+    wl_surface.damage_buffer(0, 0, w as i32, h as i32);
+    if let Err(err) = buffer.attach_to(wl_surface) {
+        eprintln!("happy-shell: overlay attach: {err}");
+        return false;
+    }
+    surface.layer.commit();
+    if let Err(err) = conn.flush() {
+        eprintln!("happy-shell: wayland flush failed: {err}");
+        *exit = true;
+        return false;
+    }
+    true
 }
 
 fn run_detached(cmd: &str) {
@@ -448,6 +982,16 @@ impl OutputHandler for App {
         output: wl_output::WlOutput,
     ) {
         self.bars.retain(|bar| bar.output != output);
+        if self
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.surface.output == output)
+        {
+            self.popup = None;
+        }
+        if self.toasts.as_ref().is_some_and(|t| t.output == output) {
+            self.toasts = None;
+        }
         self.dirty = true;
     }
 }
@@ -455,6 +999,22 @@ impl OutputHandler for App {
 impl LayerShellHandler for App {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
         let surface = layer.wl_surface();
+        if self
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.surface.layer.wl_surface() == surface)
+        {
+            self.popup = None;
+            return;
+        }
+        if self
+            .toasts
+            .as_ref()
+            .is_some_and(|t| t.layer.wl_surface() == surface)
+        {
+            self.toasts = None;
+            return;
+        }
         self.bars.retain(|bar| bar.layer.wl_surface() != surface);
         if self.bars.is_empty() {
             self.exit = true;
@@ -470,20 +1030,50 @@ impl LayerShellHandler for App {
         _serial: u32,
     ) {
         let (w, h) = configure.new_size;
-        let height = if h > 0 { h } else { self.config.bar.height };
-        let width = if w > 0 { w } else { self.fallback_width() };
         let surface = layer.wl_surface();
-        let Some(bar) = self
+        let bar_height = if h > 0 { h } else { self.config.bar.height };
+        let bar_width = if w > 0 { w } else { self.fallback_width() };
+        if let Some(bar) = self
             .bars
             .iter_mut()
             .find(|b| b.layer.wl_surface() == surface)
-        else {
+        {
+            bar.height = bar_height;
+            bar.width = bar_width;
+            bar.configured = true;
+            self.dirty = true;
             return;
-        };
-        bar.height = height;
-        bar.width = width;
-        bar.configured = true;
-        self.dirty = true;
+        }
+        if let Some(popup) = self
+            .popup
+            .as_mut()
+            .filter(|p| p.surface.layer.wl_surface() == surface)
+        {
+            let s = &mut popup.surface;
+            if w > 0 {
+                s.width = w;
+            }
+            if h > 0 {
+                s.height = h;
+            }
+            s.configured = true;
+            self.dirty = true;
+            return;
+        }
+        if let Some(t) = self
+            .toasts
+            .as_mut()
+            .filter(|t| t.layer.wl_surface() == surface)
+        {
+            if w > 0 {
+                t.width = w;
+            }
+            if h > 0 {
+                t.height = h;
+            }
+            t.configured = true;
+            self.dirty = true;
+        }
     }
 }
 
@@ -507,6 +1097,12 @@ impl SeatHandler for App {
                 Err(err) => eprintln!("happy-shell: failed to get pointer: {err}"),
             }
         }
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            match self.seat_state.get_keyboard(qh, &seat, None) {
+                Ok(keyboard) => self.keyboard = Some(keyboard),
+                Err(err) => eprintln!("happy-shell: failed to get keyboard: {err}"),
+            }
+        }
     }
 
     fn remove_capability(
@@ -521,9 +1117,83 @@ impl SeatHandler for App {
                 pointer.release();
             }
         }
+        if capability == Capability::Keyboard {
+            if let Some(keyboard) = self.keyboard.take() {
+                keyboard.release();
+            }
+        }
     }
 
     fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
+}
+
+impl KeyboardHandler for App {
+    fn enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _surface: &wl_surface::WlSurface,
+        _serial: u32,
+        _raw: &[u32],
+        _keysyms: &[Keysym],
+    ) {
+    }
+
+    fn leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _surface: &wl_surface::WlSurface,
+        _serial: u32,
+    ) {
+    }
+
+    fn press_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        self.on_key(event);
+    }
+
+    fn repeat_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        self.on_key(event);
+    }
+
+    fn release_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        _event: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        modifiers: Modifiers,
+        _raw: RawModifiers,
+        _layout: u32,
+    ) {
+        self.modifiers = modifiers;
     }
 }
 
@@ -535,17 +1205,57 @@ impl PointerHandler for App {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let mut actions = Vec::new();
+        enum Target<'a> {
+            Bar(&'a BarSurface),
+            Popup(&'a Popup),
+            Toasts(&'a OverlaySurface),
+        }
+
+        let mut actions: Vec<Action> = Vec::new();
+        let mut clicked_bar = false;
+        let mut active_output: Option<wl_output::WlOutput> = None;
+
         for event in events {
             let (x, y) = (event.position.0 as f32, event.position.1 as f32);
-            let action = match event.kind {
+            let target = if let Some(bar) = self
+                .bars
+                .iter()
+                .find(|b| b.layer.wl_surface() == &event.surface)
+            {
+                Some(Target::Bar(bar))
+            } else if let Some(p) = self
+                .popup
+                .as_ref()
+                .filter(|p| p.surface.layer.wl_surface() == &event.surface)
+            {
+                Some(Target::Popup(p))
+            } else {
+                self.toasts
+                    .as_ref()
+                    .filter(|t| t.layer.wl_surface() == &event.surface)
+                    .map(Target::Toasts)
+            };
+            let Some(target) = target else {
+                continue;
+            };
+            let (hits, output) = match &target {
+                Target::Bar(b) => (b.hits.as_slice(), b.output.clone()),
+                Target::Popup(p) => (p.surface.hits.as_slice(), p.surface.output.clone()),
+                Target::Toasts(t) => (t.hits.as_slice(), t.output.clone()),
+            };
+            if matches!(event.kind, PointerEventKind::Press { .. }) {
+                active_output = Some(output);
+                if matches!(target, Target::Bar(_)) {
+                    clicked_bar = true;
+                }
+            }
+            let hit = hits.iter().find(|h| h.contains(x, y));
+            let action = match &event.kind {
                 PointerEventKind::Press { button, .. } => {
-                    if button == BTN_LEFT {
-                        self.find_hit(&event.surface, x, y)
-                            .and_then(|h| h.actions.click.clone())
-                    } else if button == BTN_RIGHT {
-                        self.find_hit(&event.surface, x, y)
-                            .and_then(|h| h.actions.right_click.clone())
+                    if *button == BTN_LEFT {
+                        hit.and_then(|h| h.actions.click.clone())
+                    } else if *button == BTN_RIGHT {
+                        hit.and_then(|h| h.actions.right_click.clone())
                     } else {
                         None
                     }
@@ -559,7 +1269,7 @@ impl PointerHandler for App {
                     if step == 0 {
                         None
                     } else {
-                        self.find_hit(&event.surface, x, y).and_then(|h| {
+                        hit.and_then(|h| {
                             if step > 0 {
                                 h.actions.scroll_down.clone()
                             } else {
@@ -573,6 +1283,18 @@ impl PointerHandler for App {
             if let Some(action) = action {
                 actions.push(action);
             }
+        }
+
+        if let Some(output) = active_output {
+            self.active_output = Some(output);
+        }
+        // Clicking the bar dismisses an open popup first, unless the click is
+        // itself an OpenPopup action (the clock toggles its calendar).
+        if clicked_bar
+            && self.popup.is_some()
+            && !actions.iter().any(|a| matches!(a, Action::OpenPopup(_)))
+        {
+            self.close_popup();
         }
         for action in actions {
             self.handle_action(action);

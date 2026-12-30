@@ -33,7 +33,28 @@ borde de 1 px, separadores finos y medidores de bloques con brillo superior de 1
 **Fase 1** — barra layer-shell multi-monitor, renderer CPU, config KDL.
 
 **Fase 2** — todos los widgets de la waybar original (los workspaces de niri existen como
-módulo opcional `workspaces`, desactivado por defecto; si no se usa, no se abre ni el socket IPC):
+módulo opcional `workspaces`, desactivado por defecto; si no se usa, no se abre ni el socket IPC).
+
+**Fase 3** — interacción y popups (dibujados por el propio shell, sin rofi/fuzzel):
+
+- **Launcher** (botón `󰍉` de la barra o `happy-shell launcher`): busca en las aplicaciones
+  `.desktop` de XDG, Flatpak y Snap; escribe para filtrar, `↑`/`↓` para elegir, `Enter`
+  para abrir, `Esc` para cerrar; clic para lanzar. Las apps con `Terminal=true` se abren con
+  `terminal` (por defecto `"kitty -e"`).
+- **Calendario** (clic en el reloj o `happy-shell calendar`): mes actual con hoy resaltado en
+  acento, flechas o `←`/`→` para cambiar de mes, `Esc` o clic en un día para cerrar.
+- **Menú de energía nativo** (botón de power o `happy-shell power`): Apagar, Reiniciar,
+  Suspender y Cerrar sesión; navegable con ratón o `↑`/`↓`/`Enter`/`Esc`. Los comandos se
+  pueden sobreescribir en `modules { power { shutdown "..." } }`.
+- **Notificaciones**: servidor `org.freedesktop.Notifications` propio (zbus) con toasts
+  apilados bajo la barra a la derecha (máx. 3 visibles, 2 líneas de cuerpo con ajuste,
+  tiempo de expiración del cliente, clic para descartar, señal `NotificationClosed`).
+  Si otro daemon (mako, dunst…) tiene el nombre, espera en segundo plano y toma el relevo
+  en cuanto se detiene; no hay conflicto mientras conviven.
+- **Control por IPC**: `happy-shell launcher|power|calendar|close` habla por un socket Unix
+  (`$XDG_RUNTIME_DIR/happy-shell.sock`) con la instancia en marcha, ideal para atajos de niri.
+- Los popups se colocan en el **monitor enfocado** (vía IPC de niri) usando anclaje inferior
+  para que las zonas exclusivas de la barra no los desplacen.
 
 | Widget | Fuente | Notas |
 |---|---|---|
@@ -50,26 +71,28 @@ módulo opcional `workspaces`, desactivado por defecto; si no se usa, no se abre
 | `mpris` | `playerctl` (cada 2 s + refresco al clic) | título/artista truncados, icono por reproductor, estado pausa |
 | `media-prev` / `media-play` / `media-next` | MPRIS | controles de reproducción |
 | `tray` | D-Bus SNI (`StatusNotifierWatcher` + `StatusNotifierItem`) | zbus; iconos por tema (PNG) o `IconPixmap`; clic = Activate, clic derecho = ContextMenu |
-| `power` | comando configurable | por defecto lanza tu menú de apagado |
+| `power` | menú de energía nativo | clic abre el popup; comandos configurables |
+| `launcher` | `.desktop` (XDG/Flatpak/Snap) | botón `󰍉` que abre el launcher |
 | `workspaces` (opcional) | IPC de niri | por output, clic para enfocar; añádelo a `modules-left` si lo quieres |
 
 Medido en release con dos monitores (1440×900 + 1920×1080) y todos los widgets activos:
 
 | Métrica | Valor |
 |---|---|
-| RAM en reposo (RSS, proceso barra) | ~12.5 MB |
-| Pico de RAM (VmHWM) | ~12.5 MB |
-| Helper `pactl subscribe` (hijo) | ~5.8 MB |
-| **Total shell + helper** | **~18 MB** |
-| CPU en reposo (proceso + hijos de polling) | ~2.6 % de un núcleo |
-| Binario (stripped) | ~5.3 MB |
+| RAM en reposo (RSS, proceso barra) | ~13.2 MB |
+| Pico de RAM (VmHWM) | ~13.2 MB |
+| Helper `pactl subscribe` (hijo) | ~5.7 MB |
+| **Total shell + helper** | **~19 MB** |
+| CPU en reposo (proceso + hijos de polling) | ~2.5 % de un núcleo |
+| Binario (stripped) | ~5.6 MB |
 | Objetivo de diseño | < 50 MB |
 
 ## Roadmap
 
 - [x] **Fase 1** — esqueleto layer-shell multi-monitor, renderer CPU, config KDL, workspaces + reloj.
 - [x] **Fase 2** — widgets: CPU, RAM, temperatura, brillo, batería, red, bluetooth, volumen, micro, MPRIS, controles multimedia, bandeja SNI, power; diseño grafito + acento.
-- [ ] **Fase 3** — interacción y popups: launcher, notificaciones, lockscreen, calendario, menú de energía nativo.
+- [x] **Fase 3** — popups propios (overlay layer-shell + teclado): launcher, calendario, menú de energía nativo, notificaciones (servidor D-Bus + toasts) e IPC para atajos.
+- [ ] **Fase 3b** — pendiente: lockscreen (ext-session-lock + PAM) y menús contextuales DBusMenu de la bandeja.
 - [ ] **Fase 4** — script instalador e integración con niri/systemd de usuario.
 
 ## Compilar
@@ -152,6 +175,15 @@ precisión tipo `{used:0.1f}`.
 Acciones por widget: `click`, `click-right`, `scroll-up`, `scroll-down`.
 Una cadena vacía (`click ""`) desactiva la acción por defecto.
 
+Órdenes para la instancia en marcha (p. ej. desde atajos de niri):
+
+```sh
+happy-shell launcher   # abre/cierra el launcher
+happy-shell power      # abre/cierra el menú de energía
+happy-shell calendar   # abre/cierra el calendario
+happy-shell close      # cierra cualquier popup
+```
+
 Opciones de línea de comandos: `--config <ruta>`, `--print-config`, `--version`, `--help`.
 
 ## Uso con niri
@@ -163,6 +195,16 @@ spawn-at-startup "happy-shell"
 ```
 
 (o la ruta absoluta al binario). Si aún tienes waybar, quita su `spawn-at-startup`.
+
+Atajos de ejemplo en `~/.config/niri/config.kdl`:
+
+```kdl
+Mod+Space hotkey-overlay-title="Lanzador: happy-shell" { spawn "happy-shell" "launcher"; }
+Mod+Shift+E hotkey-overlay-title="Energía: happy-shell" { spawn "happy-shell" "power"; }
+```
+
+Para que las notificaciones las dibuje happy-shell, detén `mako` (o quítalo del arranque):
+happy-shell toma `org.freedesktop.Notifications` automáticamente en cuanto queda libre.
 
 La bandeja funciona de dos modos:
 
@@ -178,6 +220,9 @@ src/
 ├── main.rs            # bucle de eventos (calloop + Wayland + canales + tick de 1 s)
 ├── app.rs             # estado Wayland: superficies por output, puntero, buffers shm, acciones
 ├── bar.rs             # layout, widgets, gauges, separadores y regiones clicables
+├── popup.rs           # dibujo de launcher, calendario, menú de energía y toasts
+├── launcher.rs        # parseo de .desktop, filtrado y lanzamiento de apps
+├── ipc.rs             # socket de control (happy-shell launcher|power|calendar|close)
 ├── render.rs          # renderer CPU (tiny-skia) + texto cacheado (cosmic-text) → ARGB
 ├── niri.rs            # cliente IPC de niri (solo si se usa el módulo workspaces)
 ├── config.rs          # parseo de la config KDL y paleta derivada del acento
@@ -188,7 +233,8 @@ src/
     ├── network.rs     # nmcli (polling con refresco bajo demanda)
     ├── bluetooth.rs   # bluetoothctl (polling con refresco bajo demanda)
     ├── mpris.rs       # playerctl (polling con refresco bajo demanda)
-    └── tray.rs        # bandeja SNI con zbus: watcher, items, iconos e interacción
+    ├── tray.rs        # bandeja SNI con zbus: watcher, items, iconos e interacción
+    └── notifications.rs # servidor org.freedesktop.Notifications + expiración
 ```
 
 Dependencias principales: `smithay-client-toolkit`, `calloop`, `tiny-skia`, `cosmic-text`,

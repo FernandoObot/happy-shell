@@ -49,6 +49,15 @@ const PREV_FMT: &str = "󰙣";
 const NEXT_FMT: &str = "󰙡";
 const PLAY_ICON: &str = "";
 const PAUSE_ICON: &str = "";
+const LAUNCHER_FMT: &str = "󰍉";
+
+/// Which overlay popup to open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupRequest {
+    Calendar,
+    Launcher,
+    Power,
+}
 
 /// Something the bar can do on click or scroll.
 #[derive(Debug, Clone)]
@@ -62,6 +71,17 @@ pub enum Action {
         path: String,
         method: TrayMethod,
     },
+    /// Open (or toggle) an overlay popup.
+    OpenPopup(PopupRequest),
+    ClosePopup,
+    /// Move the calendar month by a delta.
+    CalendarShift(i32),
+    /// Launch the application with this desktop id.
+    LauncherLaunch(String),
+    /// Run a power menu command.
+    PowerCommand(String),
+    /// Close the notification with this id.
+    DismissNotification(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,6 +560,9 @@ fn widget_actions(ctx: &Ctx, name: &str) -> HitActions {
             "click",
             match name {
                 "bluetooth" => Some(Action::ToggleBluetooth),
+                "clock" => Some(Action::OpenPopup(PopupRequest::Calendar)),
+                "power" => Some(Action::OpenPopup(PopupRequest::Power)),
+                "launcher" => Some(Action::OpenPopup(PopupRequest::Launcher)),
                 "volume" | "pulseaudio" => cmd("wpctl set-mute @DEFAULT_SINK@ toggle"),
                 "microphone" | "pulseaudio#microphone" => {
                     cmd("wpctl set-mute @DEFAULT_SOURCE@ toggle")
@@ -632,7 +655,7 @@ fn pick_icon(icons: &[String], value: usize) -> String {
     icons.get(idx).cloned().unwrap_or_default()
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
+pub fn truncate_chars(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
@@ -966,6 +989,7 @@ fn widget_content(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
             };
             one(text, fg, actions)
         }
+        "launcher" => one(wc.s_or("format", LAUNCHER_FMT), fg, actions),
         "power" => one(wc.s_or("format", POWER_FMT), fg, actions),
         _ => None,
     }
