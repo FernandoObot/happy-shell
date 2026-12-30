@@ -1,5 +1,7 @@
 # happy-shell
 
+[github.com/FernandoObot/happy-shell](https://github.com/FernandoObot/happy-shell)
+
 Un shell ligero para [niri](https://github.com/YaLTeR/niri) en Wayland, escrito en Rust.
 
 La barra se dibuja con renderizado por software (`tiny-skia` + `cosmic-text`) directamente

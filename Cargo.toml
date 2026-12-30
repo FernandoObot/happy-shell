@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A lightweight Wayland shell for niri, written in Rust"
 license = "MIT"
+repository = "https://github.com/FernandoObot/happy-shell"
 
 [dependencies]
 anyhow = "1.0"
