@@ -1,3 +1,4 @@
+pub mod appicons;
 pub mod audio;
 pub mod bluetooth;
 pub mod mpris;

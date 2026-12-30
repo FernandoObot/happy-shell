@@ -1,5 +1,9 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use chrono::{Datelike, Local, Months, NaiveDate};
 use cosmic_text::Weight;
+use tiny_skia::Pixmap;
 
 use crate::bar::{Action, Hit, HitActions};
 use crate::config::{Config, Palette, Rgba};
@@ -9,8 +13,13 @@ use crate::state::NotifView;
 
 pub const CALENDAR_W: u32 = 300;
 pub const CALENDAR_H: u32 = 300;
-pub const LAUNCHER_W: u32 = 560;
-pub const LAUNCHER_H: u32 = 396;
+pub const LAUNCHER_W: u32 = 760;
+pub const LAUNCHER_H: u32 = 540;
+pub const LAUNCHER_COLS: usize = 5;
+pub const LAUNCHER_CELL_H: f32 = 92.0;
+pub const LAUNCHER_ICON: f32 = 48.0;
+const LAUNCHER_PAD: f32 = 16.0;
+const LAUNCHER_SEARCH_H: f32 = 36.0;
 pub const POWER_W: u32 = 260;
 pub const POWER_H: u32 = 208;
 pub const TOAST_W: u32 = 352;
@@ -33,7 +42,10 @@ impl CalendarState {
 #[derive(Debug, Clone)]
 pub struct LauncherState {
     pub query: String,
+    /// Index into the filtered results.
     pub selected: usize,
+    /// First visible grid row.
+    pub scroll: usize,
 }
 
 impl LauncherState {
@@ -41,6 +53,7 @@ impl LauncherState {
         Self {
             query: String::new(),
             selected: 0,
+            scroll: 0,
         }
     }
 }
@@ -107,7 +120,7 @@ pub fn toasts_height(count: usize) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Shared drawing helpers
+// Shared drawing helpers (same visual language as the bar)
 // ---------------------------------------------------------------------------
 
 /// Text color that reads well on top of the accent color.
@@ -155,9 +168,12 @@ fn measure(renderer: &mut Renderer, cfg: &Config, text: &str, size: f32, weight:
     renderer.measure_rich(text, size, icon_size_for(cfg, size), weight)
 }
 
+/// Opaque popup panel: same graphite, 1px outline and corner radius as the bar.
 fn draw_card(renderer: &mut Renderer, cfg: &Config, x: f32, y: f32, w: f32, h: f32, radius: f32) {
-    renderer.fill_round_rect(x, y, w, h, radius, cfg.palette.bg.with_alpha(252));
-    renderer.stroke_round_rect(x, y, w, h, radius, 1.0, cfg.palette.border);
+    let pal = &cfg.palette;
+    let bg = Rgba::rgb(pal.bg.r, pal.bg.g, pal.bg.b);
+    renderer.fill_round_rect(x, y, w, h, radius, bg);
+    renderer.stroke_round_rect(x, y, w, h, radius, 1.0, pal.border);
 }
 
 fn truncate_to_width(
@@ -228,7 +244,6 @@ fn wrap_text(
             break;
         }
     }
-    // Did we leave anything unplaced?
     let placed: usize = lines.iter().map(|l| l.split_whitespace().count()).sum();
     let total = text.split_whitespace().count();
     if placed < total && !lines.is_empty() {
@@ -299,7 +314,7 @@ pub fn draw_calendar(
     let (wf, hf) = (w as f32, h as f32);
     let pal = &cfg.palette;
     let fs = cfg.bar.font_size;
-    let radius = cfg.bar.radius + 3.0;
+    let radius = cfg.bar.radius;
     let mut hits = Vec::new();
     draw_card(renderer, cfg, 0.0, 0.0, wf, hf, radius);
 
@@ -445,123 +460,277 @@ pub fn draw_calendar(
 }
 
 // ---------------------------------------------------------------------------
-// Launcher
+// Launcher (icon grid + search field)
 // ---------------------------------------------------------------------------
+
+/// Cell width and number of visible rows for the launcher at a given size.
+pub fn launcher_grid_metrics(w: u32, h: u32) -> (f32, usize) {
+    let wf = w as f32;
+    let hf = h as f32;
+    let cell_w = (wf - 2.0 * LAUNCHER_PAD) / LAUNCHER_COLS as f32;
+    let grid_top = LAUNCHER_PAD + LAUNCHER_SEARCH_H + 12.0;
+    let rows = (((hf - grid_top - LAUNCHER_PAD) / LAUNCHER_CELL_H).floor() as usize).max(1);
+    (cell_w, rows)
+}
+
+/// Clamp selection/scroll into bounds and scroll so the selection is visible.
+pub fn launcher_clamp(state: &mut LauncherState, total: usize, w: u32, h: u32) {
+    let (_, rows) = launcher_grid_metrics(w, h);
+    if total == 0 {
+        state.selected = 0;
+        state.scroll = 0;
+        return;
+    }
+    if state.selected >= total {
+        state.selected = total - 1;
+    }
+    let total_rows = total.div_ceil(LAUNCHER_COLS);
+    let max_scroll = total_rows.saturating_sub(rows);
+    let sel_row = state.selected / LAUNCHER_COLS;
+    if sel_row < state.scroll {
+        state.scroll = sel_row;
+    } else if sel_row >= state.scroll + rows {
+        state.scroll = sel_row + 1 - rows;
+    }
+    state.scroll = state.scroll.min(max_scroll);
+}
+
+/// Scroll the grid by `delta` rows (mouse wheel). Keeps the selection visible.
+pub fn launcher_scroll(state: &mut LauncherState, total: usize, w: u32, h: u32, delta: i32) {
+    let (_, rows) = launcher_grid_metrics(w, h);
+    if total == 0 {
+        return;
+    }
+    let total_rows = total.div_ceil(LAUNCHER_COLS);
+    let max_scroll = total_rows.saturating_sub(rows);
+    let new_scroll = (state.scroll as i32 + delta).clamp(0, max_scroll as i32) as usize;
+    state.scroll = new_scroll;
+    // If the selection scrolled out of view, move it into the visible window.
+    let sel_row = state.selected / LAUNCHER_COLS;
+    let col = state.selected % LAUNCHER_COLS;
+    if sel_row < state.scroll {
+        state.selected = (state.scroll * LAUNCHER_COLS + col).min(total - 1);
+    } else if sel_row >= state.scroll + rows {
+        state.selected = ((state.scroll + rows - 1) * LAUNCHER_COLS + col).min(total - 1);
+    }
+    launcher_clamp(state, total, w, h);
+}
 
 pub fn draw_launcher(
     renderer: &mut Renderer,
     cfg: &Config,
     state: &LauncherState,
     apps: &[AppEntry],
+    icons: &HashMap<String, Option<Arc<Pixmap>>>,
     w: u32,
     h: u32,
 ) -> Vec<Hit> {
     let (wf, hf) = (w as f32, h as f32);
     let pal = &cfg.palette;
     let fs = cfg.bar.font_size;
-    let radius = cfg.bar.radius + 3.0;
+    let radius = cfg.bar.radius;
     let mut hits = Vec::new();
     draw_card(renderer, cfg, 0.0, 0.0, wf, hf, radius);
 
-    let pad = 16.0;
-    let search_y = pad + 14.0;
+    let pad = LAUNCHER_PAD;
+    let field_h = LAUNCHER_SEARCH_H;
+    let field_x = pad;
+    let field_y = pad;
+    let field_w = wf - 2.0 * pad;
+    // Search field: raised surface with a 1px border, like the bar panels.
+    renderer.fill_round_rect(field_x, field_y, field_w, field_h, 6.0, pal.surface);
+    renderer.stroke_round_rect(field_x, field_y, field_w, field_h, 6.0, 1.0, pal.border);
+    let sy = field_y + field_h / 2.0;
     let prompt_w = text(
         renderer,
         cfg,
-        pad,
-        search_y,
+        field_x + 12.0,
+        sy,
         "󰍉",
         fs,
         Weight::NORMAL,
         pal.accent,
-    );
-    let qx = pad + prompt_w.max(14.0) + 10.0;
+    )
+    .max(14.0);
+    let qx = field_x + 12.0 + prompt_w + 8.0;
+    let qmax = field_w - 24.0 - prompt_w - 8.0;
     if state.query.is_empty() {
         text(
             renderer,
             cfg,
             qx,
-            search_y,
-            "buscar aplicación…",
+            sy,
+            "Buscar aplicaciones…",
             fs,
             Weight::NORMAL,
             pal.faint,
         );
     } else {
-        let qw = text(
+        let shown = truncate_to_width(
             renderer,
             cfg,
-            qx,
-            search_y,
             &state.query,
             fs,
             Weight::NORMAL,
-            pal.fg,
+            (qmax - 12.0).max(20.0),
         );
-        renderer.fill_rect(qx + qw + 3.0, search_y - 8.0, 7.0, 15.0, pal.accent);
+        let qw = text(renderer, cfg, qx, sy, &shown, fs, Weight::NORMAL, pal.fg);
+        renderer.fill_rect(qx + qw + 3.0, sy - 8.0, 7.0, 15.0, pal.accent);
     }
-    let sep_y = pad + 28.0;
-    renderer.fill_rect(pad, sep_y, wf - 2.0 * pad, 1.0, pal.border);
 
     let results = launcher::filter(apps, &state.query);
-    let row_top = sep_y + 8.0;
-    let row_h = 32.0;
-    let list_x = pad - 4.0;
-    let list_w = wf - 2.0 * (pad - 4.0);
-    let footer_space = 22.0;
-    let max_rows = (((hf - row_top - footer_space) / row_h).floor() as usize).max(1);
-    if results.is_empty() {
+    let total = results.len();
+    let (cell_w, rows) = launcher_grid_metrics(w, h);
+    let grid_top = pad + field_h + 12.0;
+    let grid_h = (hf - grid_top - pad).max(0.0);
+
+    if total == 0 {
+        let msg = "sin resultados";
+        let mw = measure(renderer, cfg, msg, fs, Weight::NORMAL);
         text(
             renderer,
             cfg,
-            pad + 2.0,
-            row_top + row_h / 2.0,
-            "sin resultados",
+            (wf - mw) / 2.0,
+            grid_top + 60.0,
+            msg,
             fs,
             Weight::NORMAL,
             pal.muted,
         );
-    } else {
-        let selected = state.selected.min(results.len() - 1);
-        for (i, app) in results.iter().take(max_rows).enumerate() {
-            let y = row_top + i as f32 * row_h;
-            let cy = y + row_h / 2.0;
-            let is_sel = i == selected;
-            let color = if is_sel {
-                renderer.fill_round_rect(list_x, y + 1.0, list_w, row_h - 2.0, 6.0, pal.accent);
-                on_color(pal)
-            } else {
-                pal.fg
-            };
-            let weight = if is_sel { Weight::BOLD } else { Weight::NORMAL };
-            let name = truncate_to_width(renderer, cfg, &app.name, fs, weight, list_w - 28.0);
-            text(renderer, cfg, pad + 6.0, cy, &name, fs, weight, color);
-            hits.push(Hit {
-                x: list_x,
-                y,
-                w: list_w,
-                h: row_h,
-                actions: HitActions {
-                    click: Some(Action::LauncherLaunch(app.id.clone())),
-                    ..Default::default()
-                },
-            });
-        }
+        return hits;
     }
 
-    let hint = "enter abrir · ↑↓ elegir · esc cerrar";
-    let hint_size = (fs - 3.0).max(8.0);
-    let hw = measure(renderer, cfg, hint, hint_size, Weight::NORMAL);
-    text(
-        renderer,
-        cfg,
-        wf - pad - hw,
-        hf - 13.0,
-        hint,
-        hint_size,
-        Weight::NORMAL,
-        pal.faint,
-    );
+    // Background hit for mouse wheel scrolling over the grid.
+    hits.push(Hit {
+        x: pad,
+        y: grid_top,
+        w: wf - 2.0 * pad,
+        h: grid_h,
+        actions: HitActions {
+            scroll_up: Some(Action::LauncherScroll(-1)),
+            scroll_down: Some(Action::LauncherScroll(1)),
+            ..Default::default()
+        },
+    });
+
+    let visible = rows * LAUNCHER_COLS;
+    let start = state.scroll * LAUNCHER_COLS;
+    let end = total.min(start + visible);
+    let selected = state.selected.min(total - 1);
+    for (slot, idx) in (start..end).enumerate() {
+        let app = &results[idx];
+        let col = slot % LAUNCHER_COLS;
+        let row = slot / LAUNCHER_COLS;
+        let cx0 = pad + col as f32 * cell_w;
+        let cy0 = grid_top + row as f32 * LAUNCHER_CELL_H;
+        let center_x = cx0 + cell_w / 2.0;
+        let is_sel = idx == selected;
+
+        if is_sel {
+            renderer.fill_round_rect(
+                cx0 + 3.0,
+                cy0 + 2.0,
+                cell_w - 6.0,
+                LAUNCHER_CELL_H - 6.0,
+                6.0,
+                pal.accent.with_alpha(44),
+            );
+            renderer.stroke_round_rect(
+                cx0 + 3.0,
+                cy0 + 2.0,
+                cell_w - 6.0,
+                LAUNCHER_CELL_H - 6.0,
+                6.0,
+                1.0,
+                pal.accent,
+            );
+        }
+
+        let icon_x = center_x - LAUNCHER_ICON / 2.0;
+        let icon_y = cy0 + 10.0;
+        let icon = app
+            .icon
+            .as_ref()
+            .and_then(|name| icons.get(name))
+            .and_then(|o| o.clone());
+        if let Some(px) = icon {
+            let ps = px.width() as f32;
+            renderer.draw_pixmap(
+                &px,
+                (center_x - ps / 2.0).round() as i32,
+                (icon_y + (LAUNCHER_ICON - ps) / 2.0).round() as i32,
+            );
+        } else {
+            // Placeholder tile with the first letter of the app name.
+            renderer.fill_round_rect(
+                icon_x,
+                icon_y,
+                LAUNCHER_ICON,
+                LAUNCHER_ICON,
+                8.0,
+                pal.surface_hi,
+            );
+            renderer.stroke_round_rect(
+                icon_x,
+                icon_y,
+                LAUNCHER_ICON,
+                LAUNCHER_ICON,
+                8.0,
+                1.0,
+                pal.border,
+            );
+            let letter: String = app
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect())
+                .unwrap_or_default();
+            let lsize = fs + 6.0;
+            let lw = measure(renderer, cfg, &letter, lsize, Weight::BOLD);
+            text(
+                renderer,
+                cfg,
+                center_x - lw / 2.0,
+                icon_y + LAUNCHER_ICON / 2.0,
+                &letter,
+                lsize,
+                Weight::BOLD,
+                pal.fg,
+            );
+        }
+
+        let weight = if is_sel { Weight::BOLD } else { Weight::NORMAL };
+        let label = truncate_to_width(
+            renderer,
+            cfg,
+            &app.name,
+            fs,
+            weight,
+            (cell_w - 16.0).max(20.0),
+        );
+        let lw = measure(renderer, cfg, &label, fs, weight);
+        text(
+            renderer,
+            cfg,
+            center_x - lw / 2.0,
+            cy0 + 76.0,
+            &label,
+            fs,
+            weight,
+            pal.fg,
+        );
+
+        hits.push(Hit {
+            x: cx0 + 3.0,
+            y: cy0 + 2.0,
+            w: cell_w - 6.0,
+            h: LAUNCHER_CELL_H - 6.0,
+            actions: HitActions {
+                click: Some(Action::LauncherLaunch(app.id.clone())),
+                ..Default::default()
+            },
+        });
+    }
     hits
 }
 
@@ -579,7 +748,7 @@ pub fn draw_power(
     let (wf, hf) = (w as f32, h as f32);
     let pal = &cfg.palette;
     let fs = cfg.bar.font_size;
-    let radius = cfg.bar.radius + 3.0;
+    let radius = cfg.bar.radius;
     let mut hits = Vec::new();
     draw_card(renderer, cfg, 0.0, 0.0, wf, hf, radius);
 
@@ -642,13 +811,14 @@ pub fn draw_toasts(
     let _ = h;
     let pal = &cfg.palette;
     let fs = cfg.bar.font_size;
+    let radius = cfg.bar.radius;
     let mut hits = Vec::new();
     let pad = TOAST_PAD as f32;
     let card_w = w as f32 - 2.0 * pad;
     let card_h = TOAST_CARD_H as f32;
     for (i, n) in notifications.iter().rev().take(MAX_TOASTS).enumerate() {
         let y = pad + i as f32 * (card_h + TOAST_GAP as f32);
-        draw_card(renderer, cfg, pad, y, card_w, card_h, 6.0);
+        draw_card(renderer, cfg, pad, y, card_w, card_h, radius);
         // Accent stripe on the left.
         renderer.fill_round_rect(pad + 8.0, y + 12.0, 3.0, card_h - 24.0, 1.5, pal.accent);
         let tx = pad + 19.0;
@@ -787,7 +957,6 @@ mod tests {
                 "niri msg action quit -s"
             ]
         );
-        // Config overrides the command.
         let mut cfg2 = cfg.clone();
         let mut wc = cfg2.widget("power");
         wc.strings
@@ -797,27 +966,24 @@ mod tests {
     }
 
     #[test]
-    fn launcher_draws_rows_with_launch_actions() {
+    fn launcher_grid_draws_cells_and_scroll_hit() {
         let cfg = Config::default();
         let mut r = renderer(&cfg);
         r.resize(LAUNCHER_W, LAUNCHER_H);
-        let apps = vec![
-            AppEntry {
-                id: "firefox".into(),
-                name: "Firefox".into(),
-                exec: vec!["firefox".into()],
+        let apps: Vec<AppEntry> = (0..12)
+            .map(|i| AppEntry {
+                id: format!("app{i}"),
+                name: format!("App {i}"),
+                exec: vec!["true".into()],
                 terminal: false,
-            },
-            AppEntry {
-                id: "htop".into(),
-                name: "Htop".into(),
-                exec: vec!["htop".into()],
-                terminal: true,
-            },
-        ];
+                icon: None,
+            })
+            .collect();
+        let icons = HashMap::new();
         let mut state = LauncherState::new();
-        state.query = "f".into();
-        let hits = draw_launcher(&mut r, &cfg, &state, &apps, LAUNCHER_W, LAUNCHER_H);
+        state.query = "app".into();
+        let hits = draw_launcher(&mut r, &cfg, &state, &apps, &icons, LAUNCHER_W, LAUNCHER_H);
+        // One background scroll hit + one hit per visible result (all 12 fit in 5x5).
         let ids: Vec<String> = hits
             .iter()
             .filter_map(|h| match &h.actions.click {
@@ -825,11 +991,43 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(ids, vec!["firefox"]);
+        assert_eq!(ids.len(), 12);
+        assert_eq!(ids[0], "app0");
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h.actions.scroll_down, Some(Action::LauncherScroll(1))))
+        );
+        // Filtering narrows the grid.
+        state.query = "App 1".into();
+        let hits = draw_launcher(&mut r, &cfg, &state, &apps, &icons, LAUNCHER_W, LAUNCHER_H);
+        let ids: Vec<String> = hits
+            .iter()
+            .filter_map(|h| match &h.actions.click {
+                Some(Action::LauncherLaunch(id)) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["app1", "app10", "app11"]);
+    }
 
-        state.query.clear();
-        let hits = draw_launcher(&mut r, &cfg, &state, &apps, LAUNCHER_W, LAUNCHER_H);
-        assert_eq!(hits.len(), 2);
+    #[test]
+    fn launcher_scroll_and_clamp_keep_selection_visible() {
+        let (_, rows) = launcher_grid_metrics(LAUNCHER_W, LAUNCHER_H);
+        assert_eq!(rows, 5);
+        let mut state = LauncherState::new();
+        // 60 apps = 12 rows; page 5 rows.
+        launcher_clamp(&mut state, 60, LAUNCHER_W, LAUNCHER_H);
+        assert_eq!((state.selected, state.scroll), (0, 0));
+        launcher_scroll(&mut state, 60, LAUNCHER_W, LAUNCHER_H, 2);
+        assert_eq!(state.scroll, 2);
+        assert!(state.selected / LAUNCHER_COLS >= 2);
+        // Clamp at the bottom.
+        launcher_scroll(&mut state, 60, LAUNCHER_W, LAUNCHER_H, 100);
+        assert_eq!(state.scroll, 12 - rows);
+        // Moving selection to the last cell scrolls the grid.
+        state.selected = 59;
+        launcher_clamp(&mut state, 60, LAUNCHER_W, LAUNCHER_H);
+        assert_eq!(state.scroll, 12 - rows);
     }
 
     #[test]

@@ -1,16 +1,28 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Seek, SeekFrom};
+use std::os::fd::AsFd;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use chrono::Local;
 use niri_ipc::{Event, Workspace};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_dispatch2, delegate_registry,
+    dispatch2::Dispatch2,
     output::{OutputHandler, OutputState},
-    reexports::client::{
-        Connection, QueueHandle,
-        protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    reexports::{
+        client::{
+            Connection, Proxy, QueueHandle,
+            protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+        },
+        protocols_wlr::gamma_control::v1::client::{
+            zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1,
+            zwlr_gamma_control_v1::{Event as GammaControlEvent, ZwlrGammaControlV1},
+        },
     },
-    registry::{ProvidesRegistryState, RegistryState},
+    registry::{GlobalProxy, ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
@@ -26,6 +38,7 @@ use smithay_client_toolkit::{
     },
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
+use tiny_skia::Pixmap;
 
 use crate::bar::{self, Action, Hit, PopupRequest, TrayMethod};
 use crate::config::Config;
@@ -103,6 +116,13 @@ pub struct App {
     active_output: Option<wl_output::WlOutput>,
     /// Desktop entries for the launcher, loaded lazily.
     apps: Option<Vec<launcher::AppEntry>>,
+    /// Preloaded launcher icons keyed by their Icon= value.
+    app_icons: HashMap<String, Option<Arc<Pixmap>>>,
+    /// wlr-gamma-control manager (reading / night-light mode).
+    gamma_manager: GlobalProxy<ZwlrGammaControlManagerV1>,
+    gamma_controls: Vec<(wl_output::WlOutput, ZwlrGammaControlV1)>,
+    /// Set when the compositor rejected gamma control (avoids retry loops).
+    gamma_disabled: bool,
     dirty: bool,
     pub exit: bool,
 
@@ -127,6 +147,7 @@ impl App {
         shm: Shm,
         seat_state: SeatState,
         output_state: OutputState,
+        gamma_manager: GlobalProxy<ZwlrGammaControlManagerV1>,
         config: Config,
         renderer: Renderer,
     ) -> Self {
@@ -148,6 +169,10 @@ impl App {
             toasts: None,
             active_output: None,
             apps: None,
+            app_icons: HashMap::new(),
+            gamma_manager,
+            gamma_controls: Vec::new(),
+            gamma_disabled: false,
             dirty: false,
             exit: false,
             config,
@@ -168,12 +193,30 @@ impl App {
 
     /// Merge a widget update coming from a service thread.
     pub fn apply_update(&mut self, update: Update) {
-        let is_notifications = matches!(update, Update::Notifications(_));
-        if self.widgets.apply(update) {
-            if is_notifications {
-                self.sync_toasts();
+        match update {
+            Update::AppIcons(batch) => {
+                for (name, icon) in batch {
+                    self.app_icons.insert(name, icon);
+                }
+                if matches!(
+                    self.popup,
+                    Some(Popup {
+                        kind: PopupKind::Launcher(_),
+                        ..
+                    })
+                ) {
+                    self.dirty = true;
+                }
             }
-            self.dirty = true;
+            other => {
+                let is_notifications = matches!(other, Update::Notifications(_));
+                if self.widgets.apply(other) {
+                    if is_notifications {
+                        self.sync_toasts();
+                    }
+                    self.dirty = true;
+                }
+            }
         }
     }
 
@@ -207,6 +250,10 @@ impl App {
             "launcher" => self.toggle_popup(PopupRequest::Launcher),
             "power" => self.toggle_popup(PopupRequest::Power),
             "calendar" => self.toggle_popup(PopupRequest::Calendar),
+            "reading" => {
+                let on = !self.widgets.reading;
+                self.set_reading(on);
+            }
             "close" => self.close_popup(),
             _ => {}
         }
@@ -335,6 +382,9 @@ impl App {
                 self.bars.push(bar);
             }
         }
+        if self.widgets.reading {
+            self.enable_gamma();
+        }
     }
 
     fn fallback_width(&self) -> u32 {
@@ -397,7 +447,12 @@ impl App {
         let bottom = (out_h - top - h as i32).max(0);
         let kind = match request {
             PopupRequest::Calendar => PopupKind::Calendar(CalendarState::new()),
-            PopupRequest::Launcher => PopupKind::Launcher(LauncherState::new()),
+            PopupRequest::Launcher => {
+                if self.apps.is_none() {
+                    self.apps = Some(launcher::load_apps());
+                }
+                PopupKind::Launcher(LauncherState::new())
+            }
             PopupRequest::Power => PopupKind::Power(PowerState::new()),
         };
         if let Some(surface) = self.create_overlay(
@@ -530,17 +585,44 @@ impl App {
                     match event.keysym {
                         Keysym::Escape => op = KeyOp::Close,
                         Keysym::Return | Keysym::KP_Enter => op = KeyOp::LaunchSelected,
-                        Keysym::Up => {
+                        Keysym::Left => {
                             state.selected = state.selected.saturating_sub(1);
                             changed = true;
                         }
-                        Keysym::Down => {
+                        Keysym::Right => {
                             state.selected = state.selected.saturating_add(1);
+                            changed = true;
+                        }
+                        Keysym::Up => {
+                            state.selected = state.selected.saturating_sub(popup::LAUNCHER_COLS);
+                            changed = true;
+                        }
+                        Keysym::Down => {
+                            state.selected = state.selected.saturating_add(popup::LAUNCHER_COLS);
+                            changed = true;
+                        }
+                        Keysym::Page_Up => {
+                            state.selected =
+                                state.selected.saturating_sub(popup::LAUNCHER_COLS * 5);
+                            changed = true;
+                        }
+                        Keysym::Page_Down => {
+                            state.selected =
+                                state.selected.saturating_add(popup::LAUNCHER_COLS * 5);
+                            changed = true;
+                        }
+                        Keysym::Home => {
+                            state.selected = 0;
+                            changed = true;
+                        }
+                        Keysym::End => {
+                            state.selected = usize::MAX / 2;
                             changed = true;
                         }
                         Keysym::BackSpace => {
                             if state.query.pop().is_some() {
                                 state.selected = 0;
+                                state.scroll = 0;
                                 changed = true;
                             }
                         }
@@ -551,6 +633,7 @@ impl App {
                                 if !printable.is_empty() {
                                     state.query.push_str(&printable);
                                     state.selected = 0;
+                                    state.scroll = 0;
                                     changed = true;
                                 }
                             }
@@ -575,16 +658,16 @@ impl App {
         }
         if matches!(op, KeyOp::None) {
             if let Some(popup) = self.popup.as_mut() {
+                let (w, h) = (popup.surface.width, popup.surface.height);
                 if let PopupKind::Launcher(state) = &mut popup.kind {
-                    let count = self
+                    let total = self
                         .apps
                         .as_deref()
                         .map(|apps| launcher::filter(apps, &state.query).len())
                         .unwrap_or(0);
-                    if count == 0 {
-                        state.selected = 0;
-                    } else if state.selected >= count {
-                        state.selected = count - 1;
+                    let before = (state.selected, state.scroll);
+                    popup::launcher_clamp(state, total, w, h);
+                    if (state.selected, state.scroll) != before {
                         changed = true;
                     }
                 }
@@ -661,7 +744,98 @@ impl App {
                 run_detached(&cmd);
             }
             Action::DismissNotification(id) => services::notifications::close(id),
+            Action::ToggleReading => {
+                let on = !self.widgets.reading;
+                self.set_reading(on);
+            }
+            Action::LauncherScroll(delta) => {
+                let dims = match self.popup.as_ref() {
+                    Some(Popup {
+                        surface,
+                        kind: PopupKind::Launcher(_),
+                    }) => Some((surface.width, surface.height)),
+                    _ => None,
+                };
+                let total = self.launcher_total();
+                if let (Some((w, h)), Some(total)) = (dims, total) {
+                    if let Some(Popup {
+                        kind: PopupKind::Launcher(state),
+                        ..
+                    }) = self.popup.as_mut()
+                    {
+                        popup::launcher_scroll(state, total, w, h, delta);
+                        self.dirty = true;
+                    }
+                }
+            }
         }
+    }
+
+    fn launcher_total(&self) -> Option<usize> {
+        let Some(Popup {
+            kind: PopupKind::Launcher(state),
+            ..
+        }) = self.popup.as_ref()
+        else {
+            return None;
+        };
+        let apps = self.apps.as_deref()?;
+        Some(launcher::filter(apps, &state.query).len())
+    }
+
+    // -----------------------------------------------------------------------
+    // Reading mode (warm gamma via wlr-gamma-control)
+    // -----------------------------------------------------------------------
+
+    fn set_reading(&mut self, on: bool) {
+        if self.widgets.reading == on {
+            return;
+        }
+        self.widgets.reading = on;
+        self.dirty = true;
+        if on {
+            self.gamma_disabled = false;
+            self.enable_gamma();
+        } else {
+            self.disable_gamma();
+        }
+    }
+
+    fn enable_gamma(&mut self) {
+        if self.gamma_disabled {
+            return;
+        }
+        let Ok(manager) = self.gamma_manager.get() else {
+            eprintln!("happy-shell: wlr-gamma-control is not available on this compositor");
+            return;
+        };
+        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+        for output in outputs {
+            if self.gamma_controls.iter().any(|(o, _)| o == &output) {
+                continue;
+            }
+            let control = manager.get_gamma_control(&output, &self.qh, ());
+            self.gamma_controls.push((output, control));
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn disable_gamma(&mut self) {
+        for (_, control) in self.gamma_controls.drain(..) {
+            control.destroy();
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn apply_gamma(&mut self, control: &ZwlrGammaControlV1, size: u32) {
+        if size == 0 || !self.widgets.reading {
+            return;
+        }
+        let Some(file) = create_ramp_file(size) else {
+            return;
+        };
+        control.set_gamma(file.as_fd());
+        let _ = self.conn.flush();
     }
 
     // -----------------------------------------------------------------------
@@ -716,6 +890,7 @@ impl App {
                     &self.config,
                     state,
                     self.apps.as_deref().unwrap_or(&[]),
+                    &self.app_icons,
                     w,
                     h,
                 ),
@@ -982,6 +1157,10 @@ impl OutputHandler for App {
         output: wl_output::WlOutput,
     ) {
         self.bars.retain(|bar| bar.output != output);
+        if let Some(pos) = self.gamma_controls.iter().position(|(o, _)| o == &output) {
+            let (_, control) = self.gamma_controls.remove(pos);
+            control.destroy();
+        }
         if self
             .popup
             .as_ref()
@@ -1249,13 +1428,17 @@ impl PointerHandler for App {
                     clicked_bar = true;
                 }
             }
-            let hit = hits.iter().find(|h| h.contains(x, y));
+            let hit_action = |pick: &dyn Fn(&Hit) -> Option<&Action>| -> Option<Action> {
+                hits.iter()
+                    .filter(|h| h.contains(x, y))
+                    .find_map(|h| pick(h).cloned())
+            };
             let action = match &event.kind {
                 PointerEventKind::Press { button, .. } => {
                     if *button == BTN_LEFT {
-                        hit.and_then(|h| h.actions.click.clone())
+                        hit_action(&|h| h.actions.click.as_ref())
                     } else if *button == BTN_RIGHT {
-                        hit.and_then(|h| h.actions.right_click.clone())
+                        hit_action(&|h| h.actions.right_click.as_ref())
                     } else {
                         None
                     }
@@ -1268,14 +1451,10 @@ impl PointerHandler for App {
                     };
                     if step == 0 {
                         None
+                    } else if step > 0 {
+                        hit_action(&|h| h.actions.scroll_down.as_ref())
                     } else {
-                        hit.and_then(|h| {
-                            if step > 0 {
-                                h.actions.scroll_down.clone()
-                            } else {
-                                h.actions.scroll_up.clone()
-                            }
-                        })
+                        hit_action(&|h| h.actions.scroll_up.as_ref())
                     }
                 }
                 _ => None,
@@ -1317,3 +1496,69 @@ impl ProvidesRegistryState for App {
 
 delegate_registry!(App);
 delegate_dispatch2!(App);
+
+/// Warm gamma ramp for reading mode: red untouched, green and blue damped.
+fn create_ramp_file(size: u32) -> Option<std::fs::File> {
+    use std::io::Write;
+    const FACTORS: [f32; 3] = [1.0, 0.84, 0.63];
+    let n = size as usize;
+    let mut data = Vec::with_capacity(n * 6);
+    for factor in FACTORS {
+        for i in 0..n {
+            let t = i as f32 / (n.saturating_sub(1).max(1)) as f32;
+            let v = (t * 65535.0 * factor).round().clamp(0.0, 65535.0) as u16;
+            data.extend_from_slice(&v.to_ne_bytes());
+        }
+    }
+    let path = format!("/dev/shm/happy-shell-gamma-{}", std::process::id());
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .ok()?;
+    file.write_all(&data).ok()?;
+    file.flush().ok()?;
+    // niri reads the table from the current file offset, so rewind first.
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let _ = fs::remove_file(&path);
+    Some(file)
+}
+
+impl Dispatch2<ZwlrGammaControlManagerV1, App> for () {
+    fn event(
+        &self,
+        _app: &mut App,
+        _manager: &ZwlrGammaControlManagerV1,
+        _event: <ZwlrGammaControlManagerV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<App>,
+    ) {
+    }
+}
+
+impl Dispatch2<ZwlrGammaControlV1, App> for () {
+    fn event(
+        &self,
+        app: &mut App,
+        control: &ZwlrGammaControlV1,
+        event: <ZwlrGammaControlV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<App>,
+    ) {
+        match event {
+            GammaControlEvent::GammaSize { size } => app.apply_gamma(control, size),
+            GammaControlEvent::Failed => {
+                eprintln!("happy-shell: gamma control failed; reading mode disabled");
+                app.gamma_controls.retain(|(_, c)| c != control);
+                app.gamma_disabled = true;
+                if app.widgets.reading {
+                    app.widgets.reading = false;
+                    app.dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}

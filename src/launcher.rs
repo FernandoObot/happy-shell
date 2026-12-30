@@ -12,6 +12,8 @@ pub struct AppEntry {
     pub name: String,
     pub exec: Vec<String>,
     pub terminal: bool,
+    /// Icon= value: theme icon name or absolute path.
+    pub icon: Option<String>,
 }
 
 /// Load all applications from the XDG application directories (plus Flatpak/Snap).
@@ -81,6 +83,7 @@ pub fn parse_desktop(text: &str, id: &str) -> Option<AppEntry> {
     let mut started = false;
     let mut name: Option<String> = None;
     let mut exec_raw: Option<String> = None;
+    let mut icon: Option<String> = None;
     let mut terminal = false;
     let mut is_app = false;
     let mut hidden = false;
@@ -109,6 +112,7 @@ pub fn parse_desktop(text: &str, id: &str) -> Option<AppEntry> {
             "Name" if name.is_none() => name = Some(value.to_string()),
             "Name[es]" => name = Some(value.to_string()),
             "Exec" => exec_raw = Some(value.to_string()),
+            "Icon" if icon.is_none() => icon = Some(value.to_string()),
             "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
             "NoDisplay" | "Hidden" if value.eq_ignore_ascii_case("true") => hidden = true,
             _ => {}
@@ -127,6 +131,7 @@ pub fn parse_desktop(text: &str, id: &str) -> Option<AppEntry> {
         name,
         exec,
         terminal,
+        icon,
     })
 }
 
@@ -342,18 +347,21 @@ mod tests {
                 name: "Htop".into(),
                 exec: vec!["htop".into()],
                 terminal: true,
+                icon: None,
             },
             AppEntry {
                 id: "code".into(),
                 name: "Visual Studio Code".into(),
                 exec: vec!["code".into()],
                 terminal: false,
+                icon: None,
             },
             AppEntry {
                 id: "firefox".into(),
                 name: "Firefox".into(),
                 exec: vec!["firefox".into()],
                 terminal: false,
+                icon: None,
             },
         ];
         let names: Vec<&str> = filter(&apps, "co")

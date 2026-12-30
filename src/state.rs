@@ -119,6 +119,8 @@ pub struct Widgets {
     pub mpris: MprisState,
     pub tray: Vec<TrayItem>,
     pub notifications: Vec<NotifView>,
+    /// Reading / night-light mode (warm gamma) active.
+    pub reading: bool,
 }
 
 impl Widgets {
@@ -131,6 +133,7 @@ impl Widgets {
             Update::Mpris(v) => replace(&mut self.mpris, v),
             Update::Tray(v) => replace(&mut self.tray, v),
             Update::Notifications(v) => replace(&mut self.notifications, v),
+            Update::AppIcons(_) => false,
         }
     }
 }
@@ -153,4 +156,6 @@ pub enum Update {
     Mpris(MprisState),
     Tray(Vec<TrayItem>),
     Notifications(Vec<NotifView>),
+    /// Preloaded launcher icons: (Icon= value, 48px pixmap or None).
+    AppIcons(Vec<(String, Option<Arc<Pixmap>>)>),
 }

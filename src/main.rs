@@ -1,6 +1,7 @@
 mod app;
 mod bar;
 mod config;
+mod icons;
 mod ipc;
 mod launcher;
 mod niri;
@@ -21,7 +22,8 @@ use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
-use smithay_client_toolkit::registry::RegistryState;
+use smithay_client_toolkit::reexports::protocols_wlr::gamma_control::v1::client::zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1;
+use smithay_client_toolkit::registry::{GlobalProxy, RegistryState};
 use smithay_client_toolkit::seat::SeatState;
 use smithay_client_toolkit::shell::wlr_layer::LayerShell;
 use smithay_client_toolkit::shm::Shm;
@@ -49,6 +51,7 @@ COMMANDS (sent to the running instance; useful for compositor keybindings):
     launcher       Toggle the application launcher
     power          Toggle the power menu
     calendar       Toggle the calendar popup
+    reading        Toggle the warm reading / night-light mode
     close          Close any open popup
 
 OPTIONS:
@@ -73,7 +76,7 @@ fn parse_args() -> Result<Cli> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "launcher" | "power" | "calendar" | "close" => {
+            "launcher" | "power" | "calendar" | "reading" | "close" => {
                 return Ok(Cli::Command(arg));
             }
             "-c" | "--config" => {
@@ -120,6 +123,8 @@ fn run(config_path: Option<&Path>) -> Result<()> {
     let seat_state = SeatState::new(&globals, &qh);
     let output_state = OutputState::new(&globals, &qh);
     let registry_state = RegistryState::new(&globals);
+    let gamma_manager: GlobalProxy<ZwlrGammaControlManagerV1> =
+        GlobalProxy::from(globals.bind(&qh, 1..=1, ()));
 
     let tray_icon_size = app_tray_icon_size(&config);
     let show_workspaces = config.has_module("workspaces");
@@ -133,6 +138,7 @@ fn run(config_path: Option<&Path>) -> Result<()> {
         shm,
         seat_state,
         output_state,
+        gamma_manager,
         config,
         renderer,
     );
@@ -161,6 +167,7 @@ fn run(config_path: Option<&Path>) -> Result<()> {
     refreshers.push(services::mpris::spawn(update_tx.clone()));
     services::tray::spawn(update_tx.clone(), tray_icon_size);
     services::notifications::spawn(update_tx.clone());
+    services::appicons::spawn(update_tx.clone());
     drop(update_tx);
     app.set_refreshers(refreshers);
     handle

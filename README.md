@@ -37,12 +37,18 @@ módulo opcional `workspaces`, desactivado por defecto; si no se usa, no se abre
 
 **Fase 3** — interacción y popups (dibujados por el propio shell, sin rofi/fuzzel):
 
-- **Launcher** (botón `󰍉` de la barra o `happy-shell launcher`): busca en las aplicaciones
-  `.desktop` de XDG, Flatpak y Snap; escribe para filtrar, `↑`/`↓` para elegir, `Enter`
-  para abrir, `Esc` para cerrar; clic para lanzar. Las apps con `Terminal=true` se abren con
-  `terminal` (por defecto `"kitty -e"`).
+- **Launcher** (botón `󰍉` de la barra, `happy-shell launcher` o `Mod+Return`): cuadrícula de
+  iconos de 5 columnas con buscador arriba, como un lanzador gráfico pero opaco y con el mismo
+  estilo grafito de la barra. Carga las apps `.desktop` de XDG, Flatpak y Snap con su icono
+  (tema de iconos en PNG o SVG vía `rsvg-convert`, o ruta absoluta; si falta, muestra una
+  teja con la inicial). Escribe para filtrar, flechas para moverte por la cuadrícula
+  (`←→↑↓`, `RePág`/`AvPág`, `Inicio`/`Fin`), rueda del ratón para desplazar, `Enter` para
+  abrir, `Esc` para cerrar, clic para lanzar. Las apps con `Terminal=true` usan `terminal`
+  (por defecto `"kitty -e"`). Los iconos se precargan en segundo plano al arrancar.
 - **Calendario** (clic en el reloj o `happy-shell calendar`): mes actual con hoy resaltado en
   acento, flechas o `←`/`→` para cambiar de mes, `Esc` o clic en un día para cerrar.
+- Todos los popups comparten el diseño de la barra: panel grafito opaco, borde de 1 px, mismo
+  radio y fuente pixel, selección en el color de acento.
 - **Menú de energía nativo** (botón de power o `happy-shell power`): Apagar, Reiniciar,
   Suspender y Cerrar sesión; navegable con ratón o `↑`/`↓`/`Enter`/`Esc`. Los comandos se
   pueden sobreescribir en `modules { power { shutdown "..." } }`.
@@ -51,8 +57,13 @@ módulo opcional `workspaces`, desactivado por defecto; si no se usa, no se abre
   tiempo de expiración del cliente, clic para descartar, señal `NotificationClosed`).
   Si otro daemon (mako, dunst…) tiene el nombre, espera en segundo plano y toma el relevo
   en cuanto se detiene; no hay conflicto mientras conviven.
-- **Control por IPC**: `happy-shell launcher|power|calendar|close` habla por un socket Unix
-  (`$XDG_RUNTIME_DIR/happy-shell.sock`) con la instancia en marcha, ideal para atajos de niri.
+- **Control por IPC**: `happy-shell launcher|power|calendar|reading|close` habla por un socket
+  Unix (`$XDG_RUNTIME_DIR/happy-shell.sock`) con la instancia en marcha, ideal para atajos de
+  niri.
+- **Modo lectura**: módulo `reading` (icono `󰖔`, a la izquierda del micrófono) o
+  `happy-shell reading`: aplica una tabla gamma cálida (luz azul reducida) directamente por
+  `zwlr_gamma_control_v1` en todos los monitores, sin gammastep/redshift. Cuando está activo
+  el icono se pinta en acento; al desactivarlo o cerrar el shell se restaura el gamma original.
 - Los popups se colocan en el **monitor enfocado** (vía IPC de niri) usando anclaje inferior
   para que las zonas exclusivas de la barra no los desplacen.
 
@@ -73,18 +84,19 @@ módulo opcional `workspaces`, desactivado por defecto; si no se usa, no se abre
 | `tray` | D-Bus SNI (`StatusNotifierWatcher` + `StatusNotifierItem`) | zbus; iconos por tema (PNG) o `IconPixmap`; clic = Activate, clic derecho = ContextMenu |
 | `power` | menú de energía nativo | clic abre el popup; comandos configurables |
 | `launcher` | `.desktop` (XDG/Flatpak/Snap) | botón `󰍉` que abre el launcher |
+| `reading` | `zwlr_gamma_control_v1` | modo lectura / luz cálida; `󰖔` en acento cuando está activo |
 | `workspaces` (opcional) | IPC de niri | por output, clic para enfocar; añádelo a `modules-left` si lo quieres |
 
 Medido en release con dos monitores (1440×900 + 1920×1080) y todos los widgets activos:
 
 | Métrica | Valor |
 |---|---|
-| RAM en reposo (RSS, proceso barra) | ~13.2 MB |
-| Pico de RAM (VmHWM) | ~13.2 MB |
+| RAM en reposo (RSS, proceso barra, iconos del launcher cargados) | ~19 MB |
+| Pico de RAM (VmHWM) | ~21 MB |
 | Helper `pactl subscribe` (hijo) | ~5.7 MB |
-| **Total shell + helper** | **~19 MB** |
-| CPU en reposo (proceso + hijos de polling) | ~2.5 % de un núcleo |
-| Binario (stripped) | ~5.6 MB |
+| **Total shell + helper** | **~25 MB** |
+| CPU en reposo (proceso + hijos de polling) | ~2.5–3 % de un núcleo |
+| Binario (stripped) | ~5.7 MB |
 | Objetivo de diseño | < 50 MB |
 
 ## Roadmap
@@ -114,6 +126,8 @@ Tests: `cargo test`.
 La fuente por defecto de la config de ejemplo es **Terminess Nerd Font Mono** (OFL, la misma
 que usa yami). Si no la tienes, cópiala a `~/.local/share/fonts/` y ejecuta `fc-cache -f`;
 si falta, cosmic-text usa la fuente por defecto del sistema.
+Para los iconos SVG de las apps (y de la bandeja) se usa `rsvg-convert` si está instalado
+(`sudo apt install librsvg2-bin`); sin él solo se cargan iconos PNG o `IconPixmap`.
 
 Herramientas opcionales que usan los widgets (si faltan, el widget simplemente no
 muestra datos o su acción no hace nada): `nmcli`, `bluetoothctl`, `pactl`, `wpctl`,
@@ -181,6 +195,7 @@ Una cadena vacía (`click ""`) desactiva la acción por defecto.
 happy-shell launcher   # abre/cierra el launcher
 happy-shell power      # abre/cierra el menú de energía
 happy-shell calendar   # abre/cierra el calendario
+happy-shell reading    # activa/desactiva el modo lectura (gamma cálido)
 happy-shell close      # cierra cualquier popup
 ```
 
@@ -199,9 +214,11 @@ spawn-at-startup "happy-shell"
 Atajos de ejemplo en `~/.config/niri/config.kdl`:
 
 ```kdl
-Mod+Space hotkey-overlay-title="Lanzador: happy-shell" { spawn "happy-shell" "launcher"; }
+Mod+Return hotkey-overlay-title="Lanzador: happy-shell" { spawn "happy-shell" "launcher"; }
 Mod+Shift+E hotkey-overlay-title="Energía: happy-shell" { spawn "happy-shell" "power"; }
 ```
+
+(Instala el binario en tu PATH, p. ej. un enlace en `~/.local/bin/happy-shell`.)
 
 Para que las notificaciones las dibuje happy-shell, detén `mako` (o quítalo del arranque):
 happy-shell toma `org.freedesktop.Notifications` automáticamente en cuanto queda libre.
@@ -220,9 +237,10 @@ src/
 ├── main.rs            # bucle de eventos (calloop + Wayland + canales + tick de 1 s)
 ├── app.rs             # estado Wayland: superficies por output, puntero, buffers shm, acciones
 ├── bar.rs             # layout, widgets, gauges, separadores y regiones clicables
-├── popup.rs           # dibujo de launcher, calendario, menú de energía y toasts
+├── popup.rs           # dibujo de launcher (cuadrícula), calendario, energía y toasts
 ├── launcher.rs        # parseo de .desktop, filtrado y lanzamiento de apps
-├── ipc.rs             # socket de control (happy-shell launcher|power|calendar|close)
+├── icons.rs           # iconos del tema: PNG, SVG (rsvg-convert), rutas absolutas
+├── ipc.rs             # socket de control (happy-shell launcher|power|calendar|reading|close)
 ├── render.rs          # renderer CPU (tiny-skia) + texto cacheado (cosmic-text) → ARGB
 ├── niri.rs            # cliente IPC de niri (solo si se usa el módulo workspaces)
 ├── config.rs          # parseo de la config KDL y paleta derivada del acento
@@ -234,7 +252,8 @@ src/
     ├── bluetooth.rs   # bluetoothctl (polling con refresco bajo demanda)
     ├── mpris.rs       # playerctl (polling con refresco bajo demanda)
     ├── tray.rs        # bandeja SNI con zbus: watcher, items, iconos e interacción
-    └── notifications.rs # servidor org.freedesktop.Notifications + expiración
+    ├── notifications.rs # servidor org.freedesktop.Notifications + expiración
+    └── appicons.rs    # precarga en segundo plano de los iconos del launcher
 ```
 
 Dependencias principales: `smithay-client-toolkit`, `calloop`, `tiny-skia`, `cosmic-text`,

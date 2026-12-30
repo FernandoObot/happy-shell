@@ -40,10 +40,10 @@ bar {
     // Modules from left to right in each section.
     // Available: cpu, memory, temperature, tray, bluetooth, clock, network,
     // mpris, media-prev, media-play, media-next, volume, microphone,
-    // backlight, battery, power, workspaces (optional, off by default).
+    // reading, backlight, battery, power, workspaces (optional, off by default).
     modules-left "launcher" "cpu" "memory" "temperature" "tray"
     modules-center "bluetooth" "clock" "network"
-    modules-right "mpris" "media-prev" "media-play" "media-next" "microphone" "volume" "backlight" "battery" "power"
+    modules-right "mpris" "media-prev" "media-play" "media-next" "reading" "microphone" "volume" "backlight" "battery" "power"
 
     // Any strftime format supported by chrono.
     clock-format "%H:%M"
@@ -103,6 +103,10 @@ modules {
         click-right "pavucontrol"
         scroll-up "wpctl set-volume @DEFAULT_SINK@ 5%+"
         scroll-down "wpctl set-volume @DEFAULT_SINK@ 5%-"
+    }
+    reading {
+        // Botón de modo lectura (luz cálida); clic lo activa/desactiva.
+        format "󰖔"
     }
     microphone {
         format "{format_source}"

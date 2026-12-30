@@ -1,7 +1,4 @@
 use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -14,6 +11,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::proxy::{Builder as ProxyBuilder, CacheProperties};
 use zbus::{Connection, Proxy};
 
+use crate::icons;
 use crate::state::{TrayItem, Update};
 
 const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
@@ -375,9 +373,9 @@ async fn load_icon(
     theme_path: &str,
     icon_size: u32,
 ) -> Option<Arc<Pixmap>> {
-    // Prefer the icon theme by name (PNG files only).
+    // Prefer the icon theme by name (PNG, or SVG via rsvg-convert).
     if !icon_name.is_empty() {
-        if let Some(px) = lookup_theme_icon(icon_name, theme_path, icon_size) {
+        if let Some(px) = icons::lookup_theme_icon(icon_name, theme_path, icon_size) {
             return Some(Arc::new(px));
         }
     }
@@ -387,189 +385,14 @@ async fn load_icon(
         .into_iter()
         .filter(|(w, h, d)| *w > 0 && *h > 0 && d.len() >= (*w as usize) * (*h as usize) * 4)
         .max_by_key(|(w, h, _)| (*w as i64) * (*h as i64))?;
-    let px = pixmap_from_argb(w as u32, h as u32, &data)?;
-    Some(Arc::new(scale_pixmap(&px, icon_size)))
-}
-
-fn icon_bases(theme_path: &str) -> Vec<PathBuf> {
-    let mut bases = Vec::new();
-    if !theme_path.is_empty() {
-        bases.push(PathBuf::from(theme_path));
-    }
-    if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
-        bases.push(PathBuf::from(xdg).join("icons"));
-    }
-    if let Some(home) = env::var_os("HOME") {
-        bases.push(PathBuf::from(&home).join(".local/share/icons"));
-        bases.push(PathBuf::from(&home).join(".icons"));
-    }
-    match env::var_os("XDG_DATA_DIRS") {
-        Some(dirs) => {
-            for p in env::split_paths(&dirs) {
-                bases.push(p.join("icons"));
-            }
-        }
-        None => {
-            bases.push(PathBuf::from("/usr/local/share/icons"));
-            bases.push(PathBuf::from("/usr/share/icons"));
-        }
-    }
-    bases
-}
-
-fn lookup_theme_icon(icon_name: &str, theme_path: &str, icon_size: u32) -> Option<Pixmap> {
-    let mut names = vec![icon_name.to_string()];
-    if let Some(stripped) = icon_name.strip_suffix("-symbolic") {
-        if !stripped.is_empty() {
-            names.push(stripped.to_string());
-        }
-    }
-    const SIZES: &[&str] = &[
-        "16x16", "22x22", "24x24", "32x32", "48x48", "64x64", "128x128",
-    ];
-    const CONTEXTS: &[&str] = &[
-        "apps",
-        "status",
-        "panel",
-        "devices",
-        "places",
-        "actions",
-        "notifications",
-        "mimetypes",
-    ];
-    const PREFERRED_THEMES: &[&str] = &[
-        "hicolor",
-        "Papirus",
-        "Papirus-Dark",
-        "Adwaita",
-        "Yaru",
-        "gnome",
-        "desktop-base",
-        "default",
-    ];
-
-    for base in icon_bases(theme_path) {
-        if !base.is_dir() {
-            continue;
-        }
-        let mut theme_dirs: Vec<(usize, PathBuf)> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&base) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        let rank = PREFERRED_THEMES
-                            .iter()
-                            .position(|t| *t == name)
-                            .unwrap_or(PREFERRED_THEMES.len());
-                        theme_dirs.push((rank, path));
-                    }
-                }
-            }
-        }
-        theme_dirs.sort_by_key(|(rank, _)| *rank);
-
-        for name in &names {
-            let file = format!("{name}.png");
-            // IconThemePath style: <base>/<size>/<context>/<name>.png
-            if !theme_path.is_empty() {
-                for size in SIZES {
-                    for ctx in CONTEXTS {
-                        if let Some(px) =
-                            read_png(&base.join(size).join(ctx).join(&file), icon_size)
-                        {
-                            return Some(px);
-                        }
-                    }
-                }
-            }
-            // Standard icons root: <base>/<theme>/<size>/<context>/<name>.png
-            for (_, theme_dir) in &theme_dirs {
-                for size in SIZES {
-                    for ctx in CONTEXTS {
-                        if let Some(px) =
-                            read_png(&theme_dir.join(size).join(ctx).join(&file), icon_size)
-                        {
-                            return Some(px);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn read_png(path: &Path, icon_size: u32) -> Option<Pixmap> {
-    let bytes = fs::read(path).ok()?;
-    let px = Pixmap::decode_png(&bytes).ok()?;
-    Some(scale_pixmap(&px, icon_size))
-}
-
-/// Convert a StatusNotifierItem IconPixmap (ARGB32, network byte order,
-/// premultiplied) into a tiny-skia pixmap (premultiplied RGBA).
-fn pixmap_from_argb(w: u32, h: u32, data: &[u8]) -> Option<Pixmap> {
-    let mut px = Pixmap::new(w, h)?;
-    let dst = px.data_mut();
-    for i in 0..(w as usize * h as usize) {
-        let s = i * 4;
-        if s + 3 >= data.len() {
-            break;
-        }
-        dst[s] = data[s + 1];
-        dst[s + 1] = data[s + 2];
-        dst[s + 2] = data[s + 3];
-        dst[s + 3] = data[s];
-    }
-    Some(px)
-}
-
-/// Bilinear resize of a premultiplied RGBA pixmap to a square target size.
-fn scale_pixmap(src: &Pixmap, target: u32) -> Pixmap {
-    let (sw, sh) = (src.width(), src.height());
-    let target = target.max(1);
-    if sw == target && sh == target {
-        return src.clone();
-    }
-    if sw == 0 || sh == 0 {
-        return src.clone();
-    }
-    let Some(mut dst) = Pixmap::new(target, target) else {
-        return src.clone();
-    };
-    let sdata = src.data();
-    let ddata = dst.data_mut();
-    let tw = target as usize;
-    let (sw, sh) = (sw as usize, sh as usize);
-    for y in 0..tw {
-        let fy = (((y as f32 + 0.5) * sh as f32 / target as f32) - 0.5).clamp(0.0, sh as f32 - 1.0);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let wy = fy - y0 as f32;
-        for x in 0..tw {
-            let fx =
-                (((x as f32 + 0.5) * sw as f32 / target as f32) - 0.5).clamp(0.0, sw as f32 - 1.0);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let wx = fx - x0 as f32;
-            let di = (y * tw + x) * 4;
-            for c in 0..4 {
-                let p00 = sdata[(y0 * sw + x0) * 4 + c] as f32;
-                let p10 = sdata[(y0 * sw + x1) * 4 + c] as f32;
-                let p01 = sdata[(y1 * sw + x0) * 4 + c] as f32;
-                let p11 = sdata[(y1 * sw + x1) * 4 + c] as f32;
-                let top = p00 + (p10 - p00) * wx;
-                let bottom = p01 + (p11 - p01) * wx;
-                ddata[di + c] = (top + (bottom - top) * wy).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    dst
+    let px = icons::pixmap_from_argb(w as u32, h as u32, &data)?;
+    Some(Arc::new(icons::scale_pixmap(&px, icon_size)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::icons::{pixmap_from_argb, scale_pixmap};
 
     #[test]
     fn normalizes_and_splits_items() {
