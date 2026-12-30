@@ -1,0 +1,32 @@
+// happy-shell configuration
+// Copy to ~/.config/happy-shell/config.kdl (or pass --config <path>).
+// Colors are "#rrggbb" or "#rrggbbaa" (last byte is opacity).
+
+palette {
+    bg "#0c141bee"
+    fg "#dbe3ed"
+    accent "#8ecdf8"
+    urgent "#ffaea4"
+    muted "#8b95a1"
+    surface "#ffffff1c"
+}
+
+bar {
+    height 34
+    margin-top 6
+    margin-sides 8
+    font "JetBrainsMono Nerd Font"
+    font-size 13
+    radius 12
+    padding 12
+    gap 10
+
+    // Modules from left to right in each section.
+    // Available now: "workspaces", "clock"
+    modules-left "workspaces"
+    modules-center ""
+    modules-right "clock"
+
+    // Any strftime format supported by chrono.
+    clock-format "%H:%M"
+}

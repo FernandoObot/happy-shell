@@ -1,0 +1,202 @@
+use cosmic_text::{
+    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
+};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+
+use crate::config::Rgba;
+
+/// Line height multiplier used for every text buffer.
+pub const LINE_HEIGHT_SCALE: f32 = 1.35;
+
+/// CPU renderer: draws shapes with tiny-skia and text with cosmic-text into a
+/// single RGBA pixmap, which is then copied into the wl_shm buffer.
+pub struct Renderer {
+    font_system: FontSystem,
+    swash: SwashCache,
+    pixmap: Pixmap,
+    family: String,
+}
+
+impl Renderer {
+    pub fn new(family: &str) -> Self {
+        Self {
+            font_system: FontSystem::new(),
+            swash: SwashCache::new(),
+            pixmap: Pixmap::new(1, 1).expect("1x1 pixmap"),
+            family: family.to_string(),
+        }
+    }
+
+    /// Resize the pixmap to the bar surface and clear it to transparent.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.pixmap.width() != width || self.pixmap.height() != height {
+            if let Some(p) = Pixmap::new(width, height) {
+                self.pixmap = p;
+            }
+        }
+        self.pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 0));
+    }
+
+    pub fn line_height(&self, font_size: f32) -> f32 {
+        font_size * LINE_HEIGHT_SCALE
+    }
+
+    /// Fill an anti-aliased rounded rectangle.
+    pub fn fill_round_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        color: Rgba,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(tiny_skia::Color::from_rgba8(
+            color.r, color.g, color.b, color.a,
+        ));
+        paint.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    fn shape_text(&mut self, text: &str, size: f32, weight: Weight) -> (Buffer, f32) {
+        let metrics = Metrics::new(size, size * LINE_HEIGHT_SCALE);
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_wrap(Wrap::None);
+        buffer.set_size(None, None);
+        let attrs = Attrs::new()
+            .family(Family::Name(&self.family))
+            .weight(weight);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        let width = buffer
+            .layout_runs()
+            .map(|run| run.line_w)
+            .fold(0.0f32, f32::max);
+        (buffer, width)
+    }
+
+    /// Width of `text` in pixels at the given size/weight.
+    pub fn measure_text(&mut self, text: &str, size: f32, weight: Weight) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        self.shape_text(text, size, weight).1
+    }
+
+    /// Draw text with the top-left corner of its line box at (`x`, `y`).
+    /// Returns the advance width in pixels.
+    pub fn draw_text(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        size: f32,
+        weight: Weight,
+        color: Rgba,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let (mut buffer, width) = self.shape_text(text, size, weight);
+
+        let text_color = cosmic_text::Color::rgba(color.r, color.g, color.b, 255);
+        let global_alpha = color.a as u32;
+        let ox = x.round() as i32;
+        let oy = y.round() as i32;
+        let pw = self.pixmap.width() as i32;
+        let ph = self.pixmap.height() as i32;
+
+        let data = self.pixmap.data_mut();
+        let font_system = &mut self.font_system;
+        let swash = &mut self.swash;
+
+        buffer.draw(font_system, swash, text_color, |gx, gy, _gw, _gh, px_color| {
+            let (sr, sg, sb, coverage) = px_color.as_rgba_tuple();
+            if coverage == 0 {
+                return;
+            }
+            let px = ox + gx;
+            let py = oy + gy;
+            if px < 0 || py < 0 || px >= pw || py >= ph {
+                return;
+            }
+            // Final source alpha: glyph coverage modulated by color alpha.
+            let sa = (coverage as u32 * global_alpha + 127) / 255;
+            if sa == 0 {
+                return;
+            }
+            let inv = 255 - sa;
+            let idx = ((py * pw + px) * 4) as usize;
+            let dr = data[idx] as u32;
+            let dg = data[idx + 1] as u32;
+            let db = data[idx + 2] as u32;
+            let da = data[idx + 3] as u32;
+            // Premultiplied source-over blend.
+            data[idx] = ((sr as u32 * sa + dr * inv + 127) / 255) as u8;
+            data[idx + 1] = ((sg as u32 * sa + dg * inv + 127) / 255) as u8;
+            data[idx + 2] = ((sb as u32 * sa + db * inv + 127) / 255) as u8;
+            data[idx + 3] = ((sa * 255 + da * inv + 127) / 255) as u8;
+        });
+
+        width
+    }
+
+    /// Copy the pixmap into a wl_shm ARGB8888 (little-endian BGRA) buffer.
+    pub fn copy_to_argb(&self, dst: &mut [u8]) {
+        let src = self.pixmap.data();
+        let len = src.len().min(dst.len()) / 4 * 4;
+        for i in (0..len).step_by(4) {
+            dst[i] = src[i + 2];
+            dst[i + 1] = src[i + 1];
+            dst[i + 2] = src[i];
+            dst[i + 3] = src[i + 3];
+        }
+    }
+}
+
+/// Build a rounded-rectangle path using cubic Bézier corners.
+pub fn rounded_rect_path(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+) -> Option<tiny_skia::Path> {
+    let r = radius.min(w / 2.0).min(h / 2.0).max(0.0);
+    let mut pb = PathBuilder::new();
+    if r <= 0.01 {
+        pb.push_rect(tiny_skia::Rect::from_xywh(x, y, w, h)?);
+        return pb.finish();
+    }
+    // Control-point offset for a quarter circle with cubic Béziers.
+    let k = r * 0.5522848;
+    let (x0, y0) = (x, y);
+    let (x1, y1) = (x + w, y + h);
+
+    pb.move_to(x0 + r, y0);
+    pb.line_to(x1 - r, y0);
+    pb.cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r);
+    pb.line_to(x1, y1 - r);
+    pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+    pb.line_to(x0 + r, y1);
+    pb.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
+    pb.line_to(x0, y0 + r);
+    pb.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
+    pb.close();
+    pb.finish()
+}
