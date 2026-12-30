@@ -105,7 +105,7 @@ fn run(config_path: Option<&Path>) -> Result<()> {
 
     let tray_icon_size = app_tray_icon_size(&config);
     let show_workspaces = config.has_module("workspaces");
-    let renderer = Renderer::new(&bar.font);
+    let renderer = Renderer::new(&bar.font, &bar.icon_font);
     let mut app = App::new(
         conn.clone(),
         qh.clone(),

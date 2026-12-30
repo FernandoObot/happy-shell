@@ -25,7 +25,7 @@ const TEMP_FMT: &str = "temp {gauge} {temperatureC}°C";
 const TEMP_CRIT_FMT: &str = "temp {gauge} {temperatureC}°C";
 const BT_FMT: &str = "󰂯";
 const BT_CONNECTED_FMT: &str = "󰂱";
-const NET_WIFI: &str = "󰤥";
+const NET_WIFI: &str = "󰖩";
 const NET_ETH: &str = "󰈀 wired";
 const NET_DISCONNECTED: &str = "󰤮";
 const VOL_FMT: &str = "{icon} {volume}%";
@@ -281,9 +281,12 @@ fn section_width(modules: &[BuiltModule], cfg: &Config) -> f32 {
 
 fn run_width(renderer: &mut Renderer, ctx: &Ctx, run: &Run) -> f32 {
     match run {
-        Run::Text { text, weight, .. } => {
-            renderer.measure_text(text, ctx.cfg.bar.font_size, *weight)
-        }
+        Run::Text { text, weight, .. } => renderer.measure_rich(
+            text,
+            ctx.cfg.bar.font_size,
+            ctx.cfg.bar.icon_size(),
+            *weight,
+        ),
         Run::Space(w) => *w,
         Run::Gauge { segments, .. } => gauge_width(*segments),
     }
@@ -390,7 +393,7 @@ fn draw_content(
     hits: &mut Vec<Hit>,
 ) {
     let font_size = ctx.cfg.bar.font_size;
-    let ty = (height - renderer.line_height(font_size)) / 2.0;
+    let icon_size = ctx.cfg.bar.icon_size();
     let mut cx = x;
     for run in &content.runs {
         match run {
@@ -399,7 +402,15 @@ fn draw_content(
                 color,
                 weight,
             } => {
-                cx += renderer.draw_text(cx, ty, text, font_size, *weight, *color);
+                cx += renderer.draw_rich(
+                    cx,
+                    height / 2.0,
+                    text,
+                    font_size,
+                    icon_size,
+                    *weight,
+                    *color,
+                );
             }
             Run::Space(w) => cx += *w,
             Run::Gauge {
@@ -1024,7 +1035,6 @@ fn draw_workspaces(
     let line_h = renderer.line_height(font_size);
     let pill_h = (height - 8.0).min(line_h + 10.0);
     let pill_y = (height - pill_h) / 2.0;
-    let ty = (height - line_h) / 2.0;
 
     let mut x = start_x;
     for item in items {
@@ -1037,7 +1047,15 @@ fn draw_workspaces(
         } else {
             (pal.fg, Weight::NORMAL)
         };
-        renderer.draw_text(x + WS_PAD, ty, &item.label, font_size, weight, text_color);
+        renderer.draw_rich(
+            x + WS_PAD,
+            height / 2.0,
+            &item.label,
+            font_size,
+            font_size,
+            weight,
+            text_color,
+        );
         hits.push(Hit {
             x: (x - WS_GAP / 2.0).max(0.0),
             y: 0.0,
@@ -1209,7 +1227,7 @@ mod tests {
         // Workspaces are optional: add the module explicitly for this test.
         let mut cfg = Config::default();
         cfg.bar.modules_left.insert(0, "workspaces".to_string());
-        let mut renderer = Renderer::new(&cfg.bar.font);
+        let mut renderer = Renderer::new(&cfg.bar.font, &cfg.bar.icon_font);
         let widgets = widgets_with_everything();
         let wss = [ws(10, 1, true), ws(11, 2, false)];
         let refs: Vec<&Workspace> = wss.iter().collect();

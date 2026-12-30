@@ -134,6 +134,17 @@ impl Default for Palette {
     }
 }
 
+impl BarConfig {
+    /// Effective size for Nerd Font icon glyphs.
+    pub fn icon_size(&self) -> f32 {
+        if self.icon_size > 0.0 {
+            self.icon_size
+        } else {
+            self.font_size
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Separator {
     None,
@@ -148,6 +159,10 @@ pub struct BarConfig {
     pub margin_sides: u32,
     pub font: String,
     pub font_size: f32,
+    /// Font used only for Nerd Font icon glyphs (empty = same as `font`).
+    pub icon_font: String,
+    /// Size for Nerd Font icon glyphs (0 = same as `font_size`).
+    pub icon_size: f32,
     pub radius: f32,
     pub padding: f32,
     pub gap: f32,
@@ -169,6 +184,8 @@ impl Default for BarConfig {
             margin_sides: 10,
             font: "JetBrainsMono Nerd Font".to_string(),
             font_size: 13.0,
+            icon_font: String::new(),
+            icon_size: 0.0,
             radius: 5.0,
             padding: 10.0,
             gap: 10.0,
@@ -453,6 +470,12 @@ fn apply_bar(bar: &mut BarConfig, node: &KdlNode) -> Result<()> {
     if let Some(v) = f32_entry(node, "font-size")? {
         bar.font_size = v.clamp(6.0, 72.0);
     }
+    if let Some(v) = string_entry(node, "icon-font")? {
+        bar.icon_font = v;
+    }
+    if let Some(v) = f32_entry(node, "icon-size")? {
+        bar.icon_size = v.clamp(0.0, 96.0);
+    }
     if let Some(v) = f32_entry(node, "radius")? {
         bar.radius = v.max(0.0);
     }
@@ -668,9 +691,17 @@ mod tests {
 
     #[test]
     fn bar_parses_border_separator_and_defaults_without_workspaces() {
-        let cfg = Config::parse(r##"bar { border-width 2; separator "dot" }"##).unwrap();
+        let cfg = Config::parse(
+            r##"bar { border-width 2; separator "dot"; font-size 14; icon-font "JetBrainsMono Nerd Font"; icon-size 16 }"##,
+        )
+        .unwrap();
         assert_eq!(cfg.bar.border_width, 2);
         assert_eq!(cfg.bar.separator, Separator::Dot);
+        assert_eq!(cfg.bar.font_size, 14.0);
+        assert_eq!(cfg.bar.icon_font, "JetBrainsMono Nerd Font");
+        assert_eq!(cfg.bar.icon_size(), 16.0);
+        // icon-size 0 (default) follows font-size.
+        assert_eq!(Config::default().bar.icon_size(), 13.0);
         let defaults = Config::default();
         assert!(!defaults.has_module("workspaces"));
         assert!(defaults.has_module("cpu"));

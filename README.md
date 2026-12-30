@@ -16,7 +16,7 @@ acento** del que se deriva toda la paleta, fuente pixel (Terminess Nerd Font Mon
 borde de 1 px, separadores finos y medidores de bloques con brillo superior de 1 px
 (`cpu ▮▮▮▯▯▯ 21%`, `ram ▮▮▮▮▯▯ 4.3G`, `temp ▮▮▮▯▯▯ 46°C`).
 
-- `palette { accent "#8ecdf8" }` reconstruye los tonos de grafito (panel, texto, tenue,
+- `palette { accent "#9d4edd" }` reconstruye los tonos de grafito (panel, texto, tenue,
   borde, ember para estados críticos…) a partir del acento; cualquier clave explícita
   (`bg`, `fg`, `border`, `muted`, `urgent`, `ok`, `surface`, `surface-hi``) sobreescribe lo derivado.
 - La barra es una superficie completa con fondo redondeado, borde de 1 px (`border-width`) y
@@ -24,6 +24,9 @@ borde de 1 px, separadores finos y medidores de bloques con brillo superior de 1
   (`media-prev/play/next`) van pegados al widget MPRIS sin separador.
 - Cualquier widget acepta `{gauge}` en su formato y `gauge N` (segmentos, 0 lo desactiva);
   por defecto CPU, RAM y temperatura usan 6 segmentos de 8×10 px.
+- Los glifos de iconos (áreas Unicode de uso privado, Nerd Font) se detectan solos y se
+  dibujan con su propia fuente y tamaño (`icon-font`, `icon-size`) centrados respecto al
+  texto, para que iconos y letras queden a la par aunque la fuente del texto sea pixel.
 
 ## Estado
 
@@ -107,7 +110,7 @@ La config tiene tres bloques:
 
 ```kdl
 palette {
-    accent "#8ecdf8"   // el resto del grafito se deriva de aquí
+    accent "#9d4edd"   // el resto del grafito se deriva de aquí
 }
 
 bar {
@@ -116,6 +119,8 @@ bar {
     margin-sides 10
     font "Terminess Nerd Font Mono"
     font-size 14
+    icon-font "JetBrainsMono Nerd Font" // solo para iconos Nerd (vacío = la del texto)
+    icon-size 15                        // tamaño de iconos (0 = igual que font-size)
     radius 5
     padding 10
     gap 10

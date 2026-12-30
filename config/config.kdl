@@ -27,6 +27,10 @@ bar {
     // Falls back to your system default if not installed.
     font "Terminess Nerd Font Mono"
     font-size 14
+    // Nerd Font icons are drawn with their own font/size so they balance with
+    // the letters (empty icon-font = same font as the text, icon-size 0 = font-size).
+    icon-font "JetBrainsMono Nerd Font"
+    icon-size 15
     radius 5
     padding 10
     gap 10
@@ -80,7 +84,7 @@ modules {
         click-right "blueman-manager"
     }
     network {
-        format-wifi "󰤥"
+        format-wifi "󰖩"
         format-ethernet "󰈀 wired"
         format-disconnected "󰤮"
         click "nm-connection-editor"
@@ -145,7 +149,7 @@ modules {
         click "playerctl next"
     }
     tray {
-        icon-size 16
+        icon-size 18
         spacing 6
     }
     power {

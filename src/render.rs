@@ -8,11 +8,45 @@ use crate::config::Rgba;
 /// Line height multiplier used for every text buffer.
 pub const LINE_HEIGHT_SCALE: f32 = 1.35;
 
-type TextKey = (String, u16, u32);
+type TextKey = (String, u16, u32, bool);
 
 struct CachedText {
     buffer: Buffer,
     width: f32,
+}
+
+/// True for glyphs in Unicode private-use areas, where Nerd Font icons live.
+pub fn is_icon_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
+}
+
+/// Split `text` into consecutive (slice, is_icon) segments.
+pub fn split_icon_segments(text: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut cur: Option<bool> = None;
+    for (i, ch) in text.char_indices() {
+        let icon = is_icon_char(ch);
+        match cur {
+            None => {
+                cur = Some(icon);
+                start = i;
+            }
+            Some(k) if k != icon => {
+                out.push((&text[start..i], k));
+                start = i;
+                cur = Some(icon);
+            }
+            _ => {}
+        }
+    }
+    if let Some(k) = cur {
+        out.push((&text[start..], k));
+    }
+    out
 }
 
 /// CPU renderer: draws shapes with tiny-skia and text with cosmic-text into a
@@ -25,16 +59,25 @@ pub struct Renderer {
     swash: SwashCache,
     pixmap: Pixmap,
     family: String,
+    icon_family: String,
     cache: HashMap<TextKey, CachedText>,
 }
 
 impl Renderer {
-    pub fn new(family: &str) -> Self {
+    /// `icon_family` is used for Nerd Font (private-use-area) glyphs; pass an
+    /// empty string to use the text font for icons as well.
+    pub fn new(family: &str, icon_family: &str) -> Self {
+        let icon_family = if icon_family.trim().is_empty() {
+            family
+        } else {
+            icon_family
+        };
         Self {
             font_system: FontSystem::new(),
             swash: SwashCache::new(),
             pixmap: Pixmap::new(1, 1).expect("1x1 pixmap"),
             family: family.to_string(),
+            icon_family: icon_family.to_string(),
             cache: HashMap::new(),
         }
     }
@@ -149,8 +192,8 @@ impl Renderer {
         );
     }
 
-    fn text_key(text: &str, size: f32, weight: Weight) -> TextKey {
-        (text.to_string(), weight.0, size.to_bits())
+    fn text_key(text: &str, size: f32, weight: Weight, icon: bool) -> TextKey {
+        (text.to_string(), weight.0, size.to_bits(), icon)
     }
 
     fn ensure_cached(&mut self, key: &TextKey) {
@@ -163,13 +206,16 @@ impl Renderer {
         let text = key.0.as_str();
         let size = f32::from_bits(key.2);
         let weight = Weight(key.1);
+        let family = if key.3 {
+            self.icon_family.as_str()
+        } else {
+            self.family.as_str()
+        };
         let metrics = Metrics::new(size, size * LINE_HEIGHT_SCALE);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_wrap(Wrap::None);
         buffer.set_size(None, None);
-        let attrs = Attrs::new()
-            .family(Family::Name(&self.family))
-            .weight(weight);
+        let attrs = Attrs::new().family(Family::Name(family)).weight(weight);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
         let width = buffer
@@ -179,19 +225,62 @@ impl Renderer {
         self.cache.insert(key.clone(), CachedText { buffer, width });
     }
 
-    /// Width of `text` in pixels at the given size/weight.
-    pub fn measure_text(&mut self, text: &str, size: f32, weight: Weight) -> f32 {
+    fn measure_single(&mut self, text: &str, size: f32, weight: Weight, icon: bool) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
-        let key = Self::text_key(text, size, weight);
+        let key = Self::text_key(text, size, weight, icon);
         self.ensure_cached(&key);
         self.cache.get(&key).map(|c| c.width).unwrap_or(0.0)
     }
 
+    /// Width of plain text (all glyphs at the same size/font).
+    pub fn measure_text(&mut self, text: &str, size: f32, weight: Weight) -> f32 {
+        self.measure_rich(text, size, size, weight)
+    }
+
+    /// Width of text where Nerd Font icon glyphs use `icon_size` (and the icon font).
+    pub fn measure_rich(&mut self, text: &str, size: f32, icon_size: f32, weight: Weight) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        split_icon_segments(text)
+            .into_iter()
+            .map(|(segment, icon)| {
+                let seg_size = if icon { icon_size } else { size };
+                self.measure_single(segment, seg_size, weight, icon)
+            })
+            .sum()
+    }
+
+    /// Draw text vertically centered on `y_center`. Icon glyphs are rendered
+    /// with the icon font at `icon_size` so they balance with the letters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rich(
+        &mut self,
+        x: f32,
+        y_center: f32,
+        text: &str,
+        size: f32,
+        icon_size: f32,
+        weight: Weight,
+        color: Rgba,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let mut cx = x;
+        for (segment, icon) in split_icon_segments(text) {
+            let seg_size = if icon { icon_size } else { size };
+            let ty = y_center - self.line_height(seg_size) / 2.0;
+            cx += self.draw_single(cx, ty, segment, seg_size, weight, color, icon);
+        }
+        cx - x
+    }
+
     /// Draw text with the top-left corner of its line box at (`x`, `y`).
-    /// Returns the advance width in pixels.
-    pub fn draw_text(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_single(
         &mut self,
         x: f32,
         y: f32,
@@ -199,11 +288,12 @@ impl Renderer {
         size: f32,
         weight: Weight,
         color: Rgba,
+        icon: bool,
     ) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
-        let key = Self::text_key(text, size, weight);
+        let key = Self::text_key(text, size, weight, icon);
         self.ensure_cached(&key);
 
         let Renderer {
@@ -300,4 +390,34 @@ pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<
     pb.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
     pb.close();
     pb.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_icon_glyphs_from_text() {
+        let segs = split_icon_segments("cpu 󰂯 21%");
+        assert_eq!(segs, vec![("cpu ", false), ("󰂯", true), (" 21%", false)]);
+
+        let segs = split_icon_segments("󰕾 60%");
+        assert_eq!(segs, vec![("󰕾", true), (" 60%", false)]);
+
+        let segs = split_icon_segments("plain text");
+        assert_eq!(segs, vec![("plain text", false)]);
+
+        let segs = split_icon_segments("󰂯");
+        assert_eq!(segs, vec![("󰂯", true)]);
+
+        assert!(split_icon_segments("").is_empty());
+    }
+
+    #[test]
+    fn rich_text_measures_icons_with_icon_size() {
+        let mut r = Renderer::new("DejaVu Sans", "");
+        let normal = r.measure_rich("󰕾 60%", 14.0, 14.0, Weight::NORMAL);
+        let bigger = r.measure_rich("󰕾 60%", 14.0, 20.0, Weight::NORMAL);
+        assert!(bigger > normal);
+    }
 }
