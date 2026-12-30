@@ -105,8 +105,8 @@ modules {
         scroll-down "wpctl set-volume @DEFAULT_SINK@ 5%-"
     }
     reading {
-        // Botón de modo lectura (luz cálida); clic lo activa/desactiva.
-        format "󰖔"
+        // Botón de modo lectura: clic cicla apagado -> luz cálida -> blanco y negro.
+        format "󰌵"
     }
     microphone {
         format "{format_source}"

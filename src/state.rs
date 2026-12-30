@@ -100,6 +100,25 @@ impl PartialEq for TrayItem {
     }
 }
 
+/// Reading mode cycle: off -> warm (comfortable) -> mono (black & white).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadingMode {
+    #[default]
+    Off,
+    Warm,
+    Mono,
+}
+
+impl ReadingMode {
+    pub fn next(self) -> Self {
+        match self {
+            ReadingMode::Off => ReadingMode::Warm,
+            ReadingMode::Warm => ReadingMode::Mono,
+            ReadingMode::Mono => ReadingMode::Off,
+        }
+    }
+}
+
 /// A notification shown as a toast (also used for the notifications history).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotifView {
@@ -119,8 +138,8 @@ pub struct Widgets {
     pub mpris: MprisState,
     pub tray: Vec<TrayItem>,
     pub notifications: Vec<NotifView>,
-    /// Reading / night-light mode (warm gamma) active.
-    pub reading: bool,
+    /// Current reading mode (off / warm gamma / black & white).
+    pub reading: ReadingMode,
 }
 
 impl Widgets {

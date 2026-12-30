@@ -38,8 +38,8 @@ módulo opcional `workspaces`, desactivado por defecto; si no se usa, no se abre
 **Fase 3** — interacción y popups (dibujados por el propio shell, sin rofi/fuzzel):
 
 - **Launcher** (botón `󰍉` de la barra, `happy-shell launcher` o `Mod+Return`): cuadrícula de
-  iconos de 5 columnas con buscador arriba, como un lanzador gráfico pero opaco y con el mismo
-  estilo grafito de la barra. Carga las apps `.desktop` de XDG, Flatpak y Snap con su icono
+  iconos de 5 columnas con buscador arriba, **centrada exactamente en la pantalla**, como un
+  lanzador gráfico pero opaco y con el mismo estilo grafito de la barra. Carga las apps `.desktop` de XDG, Flatpak y Snap con su icono
   (tema de iconos en PNG o SVG vía `rsvg-convert`, o ruta absoluta; si falta, muestra una
   teja con la inicial). Escribe para filtrar, flechas para moverte por la cuadrícula
   (`←→↑↓`, `RePág`/`AvPág`, `Inicio`/`Fin`), rueda del ratón para desplazar, `Enter` para
@@ -60,10 +60,16 @@ módulo opcional `workspaces`, desactivado por defecto; si no se usa, no se abre
 - **Control por IPC**: `happy-shell launcher|power|calendar|reading|close` habla por un socket
   Unix (`$XDG_RUNTIME_DIR/happy-shell.sock`) con la instancia en marcha, ideal para atajos de
   niri.
-- **Modo lectura**: módulo `reading` (icono `󰖔`, a la izquierda del micrófono) o
-  `happy-shell reading`: aplica una tabla gamma cálida (luz azul reducida) directamente por
-  `zwlr_gamma_control_v1` en todos los monitores, sin gammastep/redshift. Cuando está activo
-  el icono se pinta en acento; al desactivarlo o cerrar el shell se restaura el gamma original.
+- **Modo lectura** (módulo `reading`, icono bombilla `󰌵`, a la izquierda del micrófono, o
+  `happy-shell reading`): un clic **cicla entre tres estados**:
+  1. **Apagado** (icono tenue).
+  2. **Luz cálida** (icono en acento): tabla gamma con la luz azul reducida vía
+     `zwlr_gamma_control_v1` en todos los monitores, sin gammastep/redshift.
+  3. **Blanco y negro** (icono claro): overlay transparente a pantalla completa por monitor
+     (namespace `happy-shell-mono`) y niri desatura todo lo que queda detrás mediante una
+     `layer-rule` con `background-effect { xray false; blur false; noise 0; saturation 0 }`
+     (en GPU, sin coste de CPU para el shell; el buffer shm es disperso y no ocupa RAM real).
+  Al volver a apagado o cerrar el shell se restauran gamma y color originales.
 - Los popups se colocan en el **monitor enfocado** (vía IPC de niri) usando anclaje inferior
   para que las zonas exclusivas de la barra no los desplacen.
 
@@ -84,15 +90,15 @@ módulo opcional `workspaces`, desactivado por defecto; si no se usa, no se abre
 | `tray` | D-Bus SNI (`StatusNotifierWatcher` + `StatusNotifierItem`) | zbus; iconos por tema (PNG) o `IconPixmap`; clic = Activate, clic derecho = ContextMenu |
 | `power` | menú de energía nativo | clic abre el popup; comandos configurables |
 | `launcher` | `.desktop` (XDG/Flatpak/Snap) | botón `󰍉` que abre el launcher |
-| `reading` | `zwlr_gamma_control_v1` | modo lectura / luz cálida; `󰖔` en acento cuando está activo |
+| `reading` | `zwlr_gamma_control_v1` + overlay con `layer-rule` | modo lectura en 3 estados: apagado → luz cálida → blanco y negro; icono `󰌵` |
 | `workspaces` (opcional) | IPC de niri | por output, clic para enfocar; añádelo a `modules-left` si lo quieres |
 
 Medido en release con dos monitores (1440×900 + 1920×1080) y todos los widgets activos:
 
 | Métrica | Valor |
 |---|---|
-| RAM en reposo (RSS, proceso barra, iconos del launcher cargados) | ~19 MB |
-| Pico de RAM (VmHWM) | ~21 MB |
+| RAM en reposo (RSS, proceso barra) | ~15–19 MB |
+| Pico de RAM (VmHWM) | ~17–21 MB |
 | Helper `pactl subscribe` (hijo) | ~5.7 MB |
 | **Total shell + helper** | **~25 MB** |
 | CPU en reposo (proceso + hijos de polling) | ~2.5–3 % de un núcleo |
@@ -195,7 +201,7 @@ Una cadena vacía (`click ""`) desactiva la acción por defecto.
 happy-shell launcher   # abre/cierra el launcher
 happy-shell power      # abre/cierra el menú de energía
 happy-shell calendar   # abre/cierra el calendario
-happy-shell reading    # activa/desactiva el modo lectura (gamma cálido)
+happy-shell reading    # cicla el modo lectura: apagado -> luz cálida -> blanco y negro
 happy-shell close      # cierra cualquier popup
 ```
 
@@ -222,6 +228,21 @@ Mod+Shift+E hotkey-overlay-title="Energía: happy-shell" { spawn "happy-shell" "
 
 Para que las notificaciones las dibuje happy-shell, detén `mako` (o quítalo del arranque):
 happy-shell toma `org.freedesktop.Notifications` automáticamente en cuanto queda libre.
+
+Para el modo **blanco y negro** de `reading`, añade esta regla a `~/.config/niri/config.kdl`
+(sin ella el tercer estado no desatura nada):
+
+```kdl
+layer-rule {
+    match namespace="^happy-shell-mono$"
+    background-effect {
+        xray false
+        blur false
+        noise 0
+        saturation 0
+    }
+}
+```
 
 La bandeja funciona de dos modos:
 

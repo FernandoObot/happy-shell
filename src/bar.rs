@@ -50,7 +50,7 @@ const NEXT_FMT: &str = "󰙡";
 const PLAY_ICON: &str = "";
 const PAUSE_ICON: &str = "";
 const LAUNCHER_FMT: &str = "󰍉";
-const READING_FMT: &str = "󰖔";
+const READING_FMT: &str = "󰌵";
 
 /// Which overlay popup to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -997,7 +997,11 @@ fn widget_content(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
         }
         "launcher" => one(wc.s_or("format", LAUNCHER_FMT), fg, actions),
         "reading" => {
-            let color = if w.reading { accent } else { muted };
+            let color = match w.reading {
+                crate::state::ReadingMode::Off => muted,
+                crate::state::ReadingMode::Warm => accent,
+                crate::state::ReadingMode::Mono => fg,
+            };
             one(wc.s_or("format", READING_FMT), color, actions)
         }
         "power" => one(wc.s_or("format", POWER_FMT), fg, actions),

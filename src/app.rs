@@ -15,7 +15,9 @@ use smithay_client_toolkit::{
     reexports::{
         client::{
             Connection, Proxy, QueueHandle,
-            protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+            protocol::{
+                wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat, wl_shm, wl_surface,
+            },
         },
         protocols_wlr::gamma_control::v1::client::{
             zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1,
@@ -36,7 +38,10 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
     },
-    shm::{Shm, ShmHandler, slot::SlotPool},
+    shm::{
+        Shm, ShmHandler,
+        slot::{Buffer, SlotPool},
+    },
 };
 use tiny_skia::Pixmap;
 
@@ -47,7 +52,7 @@ use crate::niri::{self, NiriState};
 use crate::popup::{self, CalendarState, LauncherState, PowerState};
 use crate::render::Renderer;
 use crate::services::{self, sys};
-use crate::state::{Update, Widgets};
+use crate::state::{ReadingMode, Update, Widgets};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -74,6 +79,16 @@ struct OverlaySurface {
     pool: Option<SlotPool>,
     pool_width: u32,
     hits: Vec<Hit>,
+}
+
+/// Fullscreen transparent overlay whose backdrop niri desaturates
+/// (via a layer-rule with background-effect saturation 0).
+struct MonoSurface {
+    output: wl_output::WlOutput,
+    layer: LayerSurface,
+    configured: bool,
+    /// Keep the (sparse, zero-filled) shm buffer alive while the overlay is mapped.
+    _buffer: Option<(SlotPool, Buffer)>,
 }
 
 enum PopupKind {
@@ -123,6 +138,8 @@ pub struct App {
     gamma_controls: Vec<(wl_output::WlOutput, ZwlrGammaControlV1)>,
     /// Set when the compositor rejected gamma control (avoids retry loops).
     gamma_disabled: bool,
+    /// Black & white mode overlays, one per output.
+    mono_surfaces: Vec<MonoSurface>,
     dirty: bool,
     pub exit: bool,
 
@@ -173,6 +190,7 @@ impl App {
             gamma_manager,
             gamma_controls: Vec::new(),
             gamma_disabled: false,
+            mono_surfaces: Vec::new(),
             dirty: false,
             exit: false,
             config,
@@ -251,8 +269,8 @@ impl App {
             "power" => self.toggle_popup(PopupRequest::Power),
             "calendar" => self.toggle_popup(PopupRequest::Calendar),
             "reading" => {
-                let on = !self.widgets.reading;
-                self.set_reading(on);
+                let next = self.widgets.reading.next();
+                self.set_reading_mode(next);
             }
             "close" => self.close_popup(),
             _ => {}
@@ -382,8 +400,10 @@ impl App {
                 self.bars.push(bar);
             }
         }
-        if self.widgets.reading {
-            self.enable_gamma();
+        match self.widgets.reading {
+            ReadingMode::Warm => self.enable_gamma(),
+            ReadingMode::Mono => self.enable_mono(),
+            ReadingMode::Off => {}
         }
     }
 
@@ -431,7 +451,7 @@ impl App {
             PopupRequest::Launcher => (
                 popup::LAUNCHER_W,
                 popup::LAUNCHER_H,
-                ((out_h as f32) * 0.16) as i32,
+                (out_h - popup::LAUNCHER_H as i32) / 2,
                 (out_w - popup::LAUNCHER_W as i32) / 2,
             ),
             PopupRequest::Power => (
@@ -745,8 +765,8 @@ impl App {
             }
             Action::DismissNotification(id) => services::notifications::close(id),
             Action::ToggleReading => {
-                let on = !self.widgets.reading;
-                self.set_reading(on);
+                let next = self.widgets.reading.next();
+                self.set_reading_mode(next);
             }
             Action::LauncherScroll(delta) => {
                 let dims = match self.popup.as_ref() {
@@ -787,17 +807,22 @@ impl App {
     // Reading mode (warm gamma via wlr-gamma-control)
     // -----------------------------------------------------------------------
 
-    fn set_reading(&mut self, on: bool) {
-        if self.widgets.reading == on {
+    fn set_reading_mode(&mut self, mode: ReadingMode) {
+        if self.widgets.reading == mode {
             return;
         }
-        self.widgets.reading = on;
+        self.widgets.reading = mode;
         self.dirty = true;
-        if on {
-            self.gamma_disabled = false;
-            self.enable_gamma();
-        } else {
-            self.disable_gamma();
+        // Tear down the previous mode first.
+        self.disable_gamma();
+        self.destroy_mono_surfaces();
+        match mode {
+            ReadingMode::Off => {}
+            ReadingMode::Warm => {
+                self.gamma_disabled = false;
+                self.enable_gamma();
+            }
+            ReadingMode::Mono => self.enable_mono(),
         }
     }
 
@@ -827,8 +852,58 @@ impl App {
         let _ = self.conn.flush();
     }
 
+    /// Create the transparent fullscreen overlay used by black & white mode.
+    fn enable_mono(&mut self) {
+        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+        let existing: Vec<wl_output::WlOutput> = self
+            .mono_surfaces
+            .iter()
+            .map(|m| m.output.clone())
+            .collect();
+        for output in outputs {
+            if existing.contains(&output) {
+                continue;
+            }
+            let surface = self.compositor_state.create_surface(&self.qh);
+            let layer = self.layer_shell.create_layer_surface(
+                &self.qh,
+                surface,
+                Layer::Overlay,
+                Some("happy-shell-mono"),
+                Some(&output),
+            );
+            layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+            layer.set_size(0, 0);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.set_exclusive_zone(-1);
+            // Empty input region: all pointer events pass through.
+            let region = self
+                .compositor_state
+                .wl_compositor()
+                .create_region(&self.qh, ());
+            layer.wl_surface().set_input_region(Some(&region));
+            region.destroy();
+            layer.commit();
+            self.mono_surfaces.push(MonoSurface {
+                output,
+                layer,
+                configured: false,
+                _buffer: None,
+            });
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn destroy_mono_surfaces(&mut self) {
+        if self.mono_surfaces.is_empty() {
+            return;
+        }
+        self.mono_surfaces.clear();
+        let _ = self.conn.flush();
+    }
+
     fn apply_gamma(&mut self, control: &ZwlrGammaControlV1, size: u32) {
-        if size == 0 || !self.widgets.reading {
+        if size == 0 || self.widgets.reading != ReadingMode::Warm {
             return;
         }
         let Some(file) = create_ramp_file(size) else {
@@ -1161,6 +1236,7 @@ impl OutputHandler for App {
             let (_, control) = self.gamma_controls.remove(pos);
             control.destroy();
         }
+        self.mono_surfaces.retain(|m| m.output != output);
         if self
             .popup
             .as_ref()
@@ -1178,6 +1254,14 @@ impl OutputHandler for App {
 impl LayerShellHandler for App {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
         let surface = layer.wl_surface();
+        if let Some(pos) = self
+            .mono_surfaces
+            .iter()
+            .position(|m| m.layer.wl_surface() == surface)
+        {
+            self.mono_surfaces.remove(pos);
+            return;
+        }
         if self
             .popup
             .as_ref()
@@ -1210,6 +1294,43 @@ impl LayerShellHandler for App {
     ) {
         let (w, h) = configure.new_size;
         let surface = layer.wl_surface();
+        if let Some(idx) = self
+            .mono_surfaces
+            .iter()
+            .position(|m| m.layer.wl_surface() == surface)
+        {
+            if !self.mono_surfaces[idx].configured {
+                // niri applies the backdrop effect over the surface buffer size,
+                // so the transparent buffer must match the whole output.
+                let (mw, mh) = if w > 0 && h > 0 {
+                    (w, h)
+                } else {
+                    let (ow, oh) = self.output_size(&self.mono_surfaces[idx].output);
+                    (ow.max(1) as u32, oh.max(1) as u32)
+                };
+                let len = mw as usize * mh as usize * 4;
+                let shm = &self.shm;
+                if let Ok(mut pool) = SlotPool::new(len, shm) {
+                    if let Ok((buffer, _canvas)) = pool.create_buffer(
+                        mw as i32,
+                        mh as i32,
+                        (mw * 4) as i32,
+                        wl_shm::Format::Argb8888,
+                    ) {
+                        // The shm buffer is already zero-filled (fully transparent);
+                        // leave the sparse pages untouched.
+                        if buffer.attach_to(surface).is_ok() {
+                            let mono = &mut self.mono_surfaces[idx];
+                            mono.configured = true;
+                            mono.layer.commit();
+                            mono._buffer = Some((pool, buffer));
+                        }
+                    }
+                }
+                let _ = self.conn.flush();
+            }
+            return;
+        }
         let bar_height = if h > 0 { h } else { self.config.bar.height };
         let bar_width = if w > 0 { w } else { self.fallback_width() };
         if let Some(bar) = self
@@ -1553,12 +1674,24 @@ impl Dispatch2<ZwlrGammaControlV1, App> for () {
                 eprintln!("happy-shell: gamma control failed; reading mode disabled");
                 app.gamma_controls.retain(|(_, c)| c != control);
                 app.gamma_disabled = true;
-                if app.widgets.reading {
-                    app.widgets.reading = false;
+                if app.widgets.reading == ReadingMode::Warm {
+                    app.widgets.reading = ReadingMode::Off;
                     app.dirty = true;
                 }
             }
             _ => {}
         }
+    }
+}
+
+impl Dispatch2<wl_region::WlRegion, App> for () {
+    fn event(
+        &self,
+        _app: &mut App,
+        _region: &wl_region::WlRegion,
+        _event: <wl_region::WlRegion as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<App>,
+    ) {
     }
 }
