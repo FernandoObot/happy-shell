@@ -21,7 +21,7 @@ palette {
 
 bar {
     height 30
-    margin-top 5
+    margin-top 8
     margin-sides 10
     // Pixel font with Nerd Font icons (Terminess Nerd Font Mono, OFL).
     // Falls back to your system default if not installed.

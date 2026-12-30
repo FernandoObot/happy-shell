@@ -169,7 +169,12 @@ impl App {
         );
         layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone((bar_cfg.height + bar_cfg.margin_top) as i32);
-        layer.set_margin(bar_cfg.margin_top as i32, 0, 0, bar_cfg.margin_sides as i32);
+        layer.set_margin(
+            bar_cfg.margin_top as i32,
+            bar_cfg.margin_sides as i32,
+            0,
+            bar_cfg.margin_sides as i32,
+        );
         layer.set_size(0, bar_cfg.height);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         // Initial commit without a buffer so the compositor sends configure.
