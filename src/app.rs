@@ -1,15 +1,17 @@
+use std::process::{Command, Stdio};
+
 use chrono::Local;
 use niri_ipc::{Event, Workspace};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_dispatch2, delegate_registry,
     output::{OutputHandler, OutputState},
-    registry::{ProvidesRegistryState, RegistryState},
-    registry_handlers,
     reexports::client::{
         Connection, QueueHandle,
         protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
@@ -24,12 +26,15 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
 
-use crate::bar::{self, Hit, HitAction};
+use crate::bar::{self, Action, Hit, TrayMethod};
 use crate::config::Config;
 use crate::niri::{self, NiriState};
 use crate::render::Renderer;
+use crate::services::{self, sys};
+use crate::state::{Update, Widgets};
 
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 
 /// One bar layer surface bound to one wl_output.
 struct BarSurface {
@@ -64,6 +69,10 @@ pub struct App {
     renderer: Renderer,
     niri: NiriState,
     last_clock: String,
+    widgets: Widgets,
+    sys_poller: sys::Poller,
+    /// Wakes the polling services (bluetooth, network, mpris) right after a click.
+    refreshers: Vec<std::sync::mpsc::Sender<()>>,
 }
 
 impl App {
@@ -98,6 +107,9 @@ impl App {
             renderer,
             niri: NiriState::default(),
             last_clock,
+            widgets: Widgets::default(),
+            sys_poller: sys::Poller::default(),
+            refreshers: Vec::new(),
         }
     }
 
@@ -107,11 +119,33 @@ impl App {
         }
     }
 
-    /// Called once per second: redraw only if the formatted clock changed.
+    /// Merge a widget update coming from a service thread.
+    pub fn apply_update(&mut self, update: Update) {
+        if self.widgets.apply(update) {
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_refreshers(&mut self, refreshers: Vec<std::sync::mpsc::Sender<()>>) {
+        self.refreshers = refreshers;
+    }
+
+    fn refresh_services(&self) {
+        for tx in &self.refreshers {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Called once per second: clock + cheap /proc and /sys metrics.
     pub fn on_tick(&mut self) {
-        let text = Local::now().format(&self.config.bar.clock_format).to_string();
+        let text = Local::now()
+            .format(&self.config.bar.clock_format)
+            .to_string();
         if text != self.last_clock {
             self.last_clock = text;
+            self.dirty = true;
+        }
+        if self.sys_poller.poll(&mut self.widgets.sys, &self.config) {
             self.dirty = true;
         }
     }
@@ -183,9 +217,30 @@ impl App {
         if w > 0 { w as u32 } else { 800 }
     }
 
-    fn handle_action(&mut self, action: HitAction) {
+    fn handle_action(&mut self, action: Action) {
         match action {
-            HitAction::FocusWorkspace(id) => niri::focus_workspace(id),
+            Action::FocusWorkspace(id) => niri::focus_workspace(id),
+            Action::Run(cmd) => {
+                run_detached(&cmd);
+                self.refresh_services();
+            }
+            Action::ToggleBluetooth => {
+                run_detached(
+                    "if bluetoothctl show 2>/dev/null | grep -q 'Powered: yes'; then bluetoothctl power off; else bluetoothctl power on; fi",
+                );
+                self.refresh_services();
+            }
+            Action::TrayCall {
+                service,
+                path,
+                method,
+            } => {
+                let name = match method {
+                    TrayMethod::Activate => "Activate",
+                    TrayMethod::ContextMenu => "ContextMenu",
+                };
+                services::tray::call(service, path, name);
+            }
         }
     }
 
@@ -226,6 +281,7 @@ impl App {
         let hits = bar::draw_bar(
             &mut self.renderer,
             &self.config,
+            &self.widgets,
             &workspaces,
             width as f32,
             height as f32,
@@ -287,6 +343,29 @@ impl App {
     }
 }
 
+impl App {
+    fn find_hit(&self, surface: &wl_surface::WlSurface, x: f32, y: f32) -> Option<&Hit> {
+        let bar = self
+            .bars
+            .iter()
+            .find(|bar| bar.layer.wl_surface() == surface)?;
+        bar.hits.iter().find(|hit| hit.contains(x, y))
+    }
+}
+
+fn run_detached(cmd: &str) {
+    if let Err(err) = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        eprintln!("happy-shell: failed to run {cmd:?}: {err}");
+    }
+}
+
 impl CompositorHandler for App {
     fn scale_factor_changed(
         &mut self,
@@ -339,15 +418,30 @@ impl OutputHandler for App {
         &mut self.output_state
     }
 
-    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
         self.dirty = true;
     }
 
-    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
         self.dirty = true;
     }
 
-    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
         self.bars.retain(|bar| bar.output != output);
         self.dirty = true;
     }
@@ -374,7 +468,11 @@ impl LayerShellHandler for App {
         let height = if h > 0 { h } else { self.config.bar.height };
         let width = if w > 0 { w } else { self.fallback_width() };
         let surface = layer.wl_surface();
-        let Some(bar) = self.bars.iter_mut().find(|b| b.layer.wl_surface() == surface) else {
+        let Some(bar) = self
+            .bars
+            .iter_mut()
+            .find(|b| b.layer.wl_surface() == surface)
+        else {
             return;
         };
         bar.height = height;
@@ -420,7 +518,8 @@ impl SeatHandler for App {
         }
     }
 
-    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
 }
 
 impl PointerHandler for App {
@@ -433,23 +532,41 @@ impl PointerHandler for App {
     ) {
         let mut actions = Vec::new();
         for event in events {
-            let PointerEventKind::Press { button, .. } = event.kind else {
-                continue;
+            let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+            let action = match event.kind {
+                PointerEventKind::Press { button, .. } => {
+                    if button == BTN_LEFT {
+                        self.find_hit(&event.surface, x, y)
+                            .and_then(|h| h.actions.click.clone())
+                    } else if button == BTN_RIGHT {
+                        self.find_hit(&event.surface, x, y)
+                            .and_then(|h| h.actions.right_click.clone())
+                    } else {
+                        None
+                    }
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    let step = if vertical.value120 != 0 {
+                        vertical.value120
+                    } else {
+                        vertical.discrete * 120
+                    };
+                    if step == 0 {
+                        None
+                    } else {
+                        self.find_hit(&event.surface, x, y).and_then(|h| {
+                            if step > 0 {
+                                h.actions.scroll_down.clone()
+                            } else {
+                                h.actions.scroll_up.clone()
+                            }
+                        })
+                    }
+                }
+                _ => None,
             };
-            if button != BTN_LEFT {
-                continue;
-            }
-            let x = event.position.0 as f32;
-            let y = event.position.1 as f32;
-            let Some(bar) = self
-                .bars
-                .iter()
-                .find(|bar| bar.layer.wl_surface() == &event.surface)
-            else {
-                continue;
-            };
-            if let Some(hit) = bar.hits.iter().find(|hit| hit.contains(x, y)) {
-                actions.push(hit.action.clone());
+            if let Some(action) = action {
+                actions.push(action);
             }
         }
         for action in actions {

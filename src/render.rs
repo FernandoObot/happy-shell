@@ -1,6 +1,6 @@
-use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
-};
+use std::collections::HashMap;
+
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use crate::config::Rgba;
@@ -8,13 +8,24 @@ use crate::config::Rgba;
 /// Line height multiplier used for every text buffer.
 pub const LINE_HEIGHT_SCALE: f32 = 1.35;
 
+type TextKey = (String, u16, u32);
+
+struct CachedText {
+    buffer: Buffer,
+    width: f32,
+}
+
 /// CPU renderer: draws shapes with tiny-skia and text with cosmic-text into a
 /// single RGBA pixmap, which is then copied into the wl_shm buffer.
+///
+/// Shaped text buffers are cached by (text, weight, size) so that a redraw only
+/// re-shapes the widgets whose text actually changed.
 pub struct Renderer {
     font_system: FontSystem,
     swash: SwashCache,
     pixmap: Pixmap,
     family: String,
+    cache: HashMap<TextKey, CachedText>,
 }
 
 impl Renderer {
@@ -24,6 +35,7 @@ impl Renderer {
             swash: SwashCache::new(),
             pixmap: Pixmap::new(1, 1).expect("1x1 pixmap"),
             family: family.to_string(),
+            cache: HashMap::new(),
         }
     }
 
@@ -44,15 +56,7 @@ impl Renderer {
     }
 
     /// Fill an anti-aliased rounded rectangle.
-    pub fn fill_round_rect(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        radius: f32,
-        color: Rgba,
-    ) {
+    pub fn fill_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Rgba) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
@@ -73,7 +77,36 @@ impl Renderer {
         );
     }
 
-    fn shape_text(&mut self, text: &str, size: f32, weight: Weight) -> (Buffer, f32) {
+    /// Draw an already-sized icon pixmap at integer coordinates (source-over).
+    pub fn draw_pixmap(&mut self, src: &Pixmap, x: i32, y: i32) {
+        let paint = tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Nearest,
+            ..Default::default()
+        };
+        self.pixmap.draw_pixmap(
+            x,
+            y,
+            src.as_ref(),
+            &paint,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+
+    fn text_key(text: &str, size: f32, weight: Weight) -> TextKey {
+        (text.to_string(), weight.0, size.to_bits())
+    }
+
+    fn ensure_cached(&mut self, key: &TextKey) {
+        if self.cache.contains_key(key) {
+            return;
+        }
+        if self.cache.len() > 512 {
+            self.cache.clear();
+        }
+        let text = key.0.as_str();
+        let size = f32::from_bits(key.2);
+        let weight = Weight(key.1);
         let metrics = Metrics::new(size, size * LINE_HEIGHT_SCALE);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_wrap(Wrap::None);
@@ -87,7 +120,7 @@ impl Renderer {
             .layout_runs()
             .map(|run| run.line_w)
             .fold(0.0f32, f32::max);
-        (buffer, width)
+        self.cache.insert(key.clone(), CachedText { buffer, width });
     }
 
     /// Width of `text` in pixels at the given size/weight.
@@ -95,7 +128,9 @@ impl Renderer {
         if text.is_empty() {
             return 0.0;
         }
-        self.shape_text(text, size, weight).1
+        let key = Self::text_key(text, size, weight);
+        self.ensure_cached(&key);
+        self.cache.get(&key).map(|c| c.width).unwrap_or(0.0)
     }
 
     /// Draw text with the top-left corner of its line box at (`x`, `y`).
@@ -112,46 +147,62 @@ impl Renderer {
         if text.is_empty() {
             return 0.0;
         }
-        let (mut buffer, width) = self.shape_text(text, size, weight);
+        let key = Self::text_key(text, size, weight);
+        self.ensure_cached(&key);
+
+        let Renderer {
+            font_system,
+            swash,
+            pixmap,
+            cache,
+            ..
+        } = self;
+        let Some(entry) = cache.get_mut(&key) else {
+            return 0.0;
+        };
+        let width = entry.width;
+        let buffer = &mut entry.buffer;
 
         let text_color = cosmic_text::Color::rgba(color.r, color.g, color.b, 255);
         let global_alpha = color.a as u32;
         let ox = x.round() as i32;
         let oy = y.round() as i32;
-        let pw = self.pixmap.width() as i32;
-        let ph = self.pixmap.height() as i32;
+        let pw = pixmap.width() as i32;
+        let ph = pixmap.height() as i32;
+        let data = pixmap.data_mut();
 
-        let data = self.pixmap.data_mut();
-        let font_system = &mut self.font_system;
-        let swash = &mut self.swash;
-
-        buffer.draw(font_system, swash, text_color, |gx, gy, _gw, _gh, px_color| {
-            let (sr, sg, sb, coverage) = px_color.as_rgba_tuple();
-            if coverage == 0 {
-                return;
-            }
-            let px = ox + gx;
-            let py = oy + gy;
-            if px < 0 || py < 0 || px >= pw || py >= ph {
-                return;
-            }
-            // Final source alpha: glyph coverage modulated by color alpha.
-            let sa = (coverage as u32 * global_alpha + 127) / 255;
-            if sa == 0 {
-                return;
-            }
-            let inv = 255 - sa;
-            let idx = ((py * pw + px) * 4) as usize;
-            let dr = data[idx] as u32;
-            let dg = data[idx + 1] as u32;
-            let db = data[idx + 2] as u32;
-            let da = data[idx + 3] as u32;
-            // Premultiplied source-over blend.
-            data[idx] = ((sr as u32 * sa + dr * inv + 127) / 255) as u8;
-            data[idx + 1] = ((sg as u32 * sa + dg * inv + 127) / 255) as u8;
-            data[idx + 2] = ((sb as u32 * sa + db * inv + 127) / 255) as u8;
-            data[idx + 3] = ((sa * 255 + da * inv + 127) / 255) as u8;
-        });
+        buffer.draw(
+            font_system,
+            swash,
+            text_color,
+            |gx, gy, _gw, _gh, px_color| {
+                let (sr, sg, sb, coverage) = px_color.as_rgba_tuple();
+                if coverage == 0 {
+                    return;
+                }
+                let px = ox + gx;
+                let py = oy + gy;
+                if px < 0 || py < 0 || px >= pw || py >= ph {
+                    return;
+                }
+                // Final source alpha: glyph coverage modulated by color alpha.
+                let sa = (coverage as u32 * global_alpha + 127) / 255;
+                if sa == 0 {
+                    return;
+                }
+                let inv = 255 - sa;
+                let idx = ((py * pw + px) * 4) as usize;
+                let dr = data[idx] as u32;
+                let dg = data[idx + 1] as u32;
+                let db = data[idx + 2] as u32;
+                let da = data[idx + 3] as u32;
+                // Premultiplied source-over blend.
+                data[idx] = ((sr as u32 * sa + dr * inv + 127) / 255) as u8;
+                data[idx + 1] = ((sg as u32 * sa + dg * inv + 127) / 255) as u8;
+                data[idx + 2] = ((sb as u32 * sa + db * inv + 127) / 255) as u8;
+                data[idx + 3] = ((sa * 255 + da * inv + 127) / 255) as u8;
+            },
+        );
 
         width
     }
@@ -170,13 +221,7 @@ impl Renderer {
 }
 
 /// Build a rounded-rectangle path using cubic Bézier corners.
-pub fn rounded_rect_path(
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius: f32,
-) -> Option<tiny_skia::Path> {
+pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<tiny_skia::Path> {
     let r = radius.min(w / 2.0).min(h / 2.0).max(0.0);
     let mut pb = PathBuilder::new();
     if r <= 0.01 {

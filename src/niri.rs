@@ -2,8 +2,8 @@ use std::thread;
 use std::time::Duration;
 
 use calloop::channel::Sender;
-use niri_ipc::{Action, Event, Request, Response, Workspace, WorkspaceReferenceArg};
 use niri_ipc::socket::Socket;
+use niri_ipc::{Action, Event, Request, Response, Workspace, WorkspaceReferenceArg};
 
 /// Workspaces state mirrored from niri's IPC event stream.
 #[derive(Debug, Default)]
@@ -120,9 +120,7 @@ pub fn focus_workspace(id: u64) {
 
 /// Human-readable label for a workspace: its name or its index.
 pub fn workspace_label(ws: &Workspace) -> String {
-    ws.name
-        .clone()
-        .unwrap_or_else(|| ws.idx.to_string())
+    ws.name.clone().unwrap_or_else(|| ws.idx.to_string())
 }
 
 #[cfg(test)]
@@ -154,16 +152,44 @@ mod tests {
         };
         let on_edp: Vec<u64> = state.workspaces_on("eDP-1").iter().map(|w| w.id).collect();
         assert_eq!(on_edp, vec![1, 4]);
-        let on_hdmi: Vec<u64> = state.workspaces_on("HDMI-A-2").iter().map(|w| w.id).collect();
+        let on_hdmi: Vec<u64> = state
+            .workspaces_on("HDMI-A-2")
+            .iter()
+            .map(|w| w.id)
+            .collect();
         assert_eq!(on_hdmi, vec![2, 3]);
         assert!(state.workspaces_on("DP-1").is_empty());
 
         // Activating another workspace on the same output updates focus.
-        state.on_event(Event::WorkspaceActivated { id: 4, focused: true });
+        state.on_event(Event::WorkspaceActivated {
+            id: 4,
+            focused: true,
+        });
         let on_edp: Vec<u64> = state.workspaces_on("eDP-1").iter().map(|w| w.id).collect();
         assert_eq!(on_edp, vec![1, 4]);
-        assert!(state.workspaces.iter().find(|w| w.id == 4).unwrap().is_focused);
-        assert!(!state.workspaces.iter().find(|w| w.id == 1).unwrap().is_focused);
-        assert!(!state.workspaces.iter().find(|w| w.id == 1).unwrap().is_active);
+        assert!(
+            state
+                .workspaces
+                .iter()
+                .find(|w| w.id == 4)
+                .unwrap()
+                .is_focused
+        );
+        assert!(
+            !state
+                .workspaces
+                .iter()
+                .find(|w| w.id == 1)
+                .unwrap()
+                .is_focused
+        );
+        assert!(
+            !state
+                .workspaces
+                .iter()
+                .find(|w| w.id == 1)
+                .unwrap()
+                .is_active
+        );
     }
 }

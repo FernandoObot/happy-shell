@@ -3,19 +3,21 @@ mod bar;
 mod config;
 mod niri;
 mod render;
+mod services;
+mod state;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use calloop::EventLoop;
 use calloop::channel;
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::EventLoop;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
-use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::Connection;
+use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::seat::SeatState;
 use smithay_client_toolkit::shell::wlr_layer::LayerShell;
@@ -24,8 +26,13 @@ use smithay_client_toolkit::shm::Shm;
 use crate::app::App;
 use crate::config::Config;
 use crate::render::Renderer;
+use crate::state::Update;
 
 const EXAMPLE_CONFIG: &str = include_str!("../config/config.kdl");
+
+fn app_tray_icon_size(config: &Config) -> u32 {
+    config.widget("tray").i_or("icon-size", 16).clamp(8, 64) as u32
+}
 
 fn print_help() {
     println!(
@@ -83,8 +90,8 @@ fn run(config_path: Option<&Path>) -> Result<()> {
 
     let conn = Connection::connect_to_env()
         .context("failed to connect to Wayland; run happy-shell inside a Wayland session")?;
-    let (globals, event_queue) = registry_queue_init::<App>(&conn)
-        .context("failed to initialize Wayland registry")?;
+    let (globals, event_queue) =
+        registry_queue_init::<App>(&conn).context("failed to initialize Wayland registry")?;
     let qh = event_queue.handle();
 
     let compositor_state =
@@ -96,6 +103,7 @@ fn run(config_path: Option<&Path>) -> Result<()> {
     let output_state = OutputState::new(&globals, &qh);
     let registry_state = RegistryState::new(&globals);
 
+    let tray_icon_size = app_tray_icon_size(&config);
     let renderer = Renderer::new(&bar.font);
     let mut app = App::new(
         conn.clone(),
@@ -110,7 +118,8 @@ fn run(config_path: Option<&Path>) -> Result<()> {
         renderer,
     );
 
-    let mut event_loop: EventLoop<App> = EventLoop::try_new().context("failed to create event loop")?;
+    let mut event_loop: EventLoop<App> =
+        EventLoop::try_new().context("failed to create event loop")?;
     let handle = event_loop.handle();
 
     // Wayland events (layer surface configure, pointer input, outputs...).
@@ -123,6 +132,25 @@ fn run(config_path: Option<&Path>) -> Result<()> {
             Ok(dispatched)
         })
         .map_err(|err| anyhow!("failed to insert Wayland source: {err:?}"))?;
+
+    // Widget services (audio, network, bluetooth, mpris, tray).
+    let (update_tx, update_rx) = channel::channel::<Update>();
+    let mut refreshers = Vec::new();
+    services::audio::spawn(update_tx.clone());
+    refreshers.push(services::network::spawn(update_tx.clone()));
+    refreshers.push(services::bluetooth::spawn(update_tx.clone()));
+    refreshers.push(services::mpris::spawn(update_tx.clone()));
+    services::tray::spawn(update_tx.clone(), tray_icon_size);
+    drop(update_tx);
+    app.set_refreshers(refreshers);
+    handle
+        .insert_source(update_rx, |event, _, app: &mut App| {
+            if let channel::Event::Msg(update) = event {
+                app.apply_update(update);
+                app.redraw_if_dirty();
+            }
+        })
+        .map_err(|err| anyhow!("failed to insert update channel: {err:?}"))?;
 
     // niri IPC events (workspaces, ...).
     let (niri_tx, niri_rx) = channel::channel::<niri_ipc::Event>();

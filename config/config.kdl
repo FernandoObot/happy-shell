@@ -22,11 +22,115 @@ bar {
     gap 10
 
     // Modules from left to right in each section.
-    // Available now: "workspaces", "clock"
-    modules-left "workspaces"
-    modules-center ""
-    modules-right "clock"
+    // Available: workspaces, clock, cpu, memory, temperature, tray, bluetooth,
+    // network, mpris, media-prev, media-play, media-next, volume, microphone,
+    // backlight, battery, power.
+    modules-left "workspaces" "cpu" "memory" "temperature" "tray"
+    modules-center "bluetooth" "clock" "network"
+    modules-right "mpris" "media-prev" "media-play" "media-next" "microphone" "volume" "backlight" "battery" "power"
 
     // Any strftime format supported by chrono.
     clock-format "%H:%M"
+}
+
+// Per-widget options. Every option shown here is also the built-in default
+// (except click actions for "power"). Placeholders:
+//   {usage} {used} {total} {percentage} {temperatureC} {icon} {capacity}
+//   {volume} {title} {artist} {player_icon} {status_icon} {essid} {format_source}
+// Precision specs like {used:0.1f} are supported too.
+modules {
+    cpu {
+        format " {usage}%"
+        interval 2
+        click-right "kitty -e btop"
+    }
+    memory {
+        format " {used:0.1f}G"
+        click-right "kitty -e btop"
+    }
+    temperature {
+        thermal-zone 3
+        critical-threshold 80
+        format " {temperatureC}°C"
+        format-critical " {temperatureC}°C"
+        click-right "kitty -e btop"
+    }
+    bluetooth {
+        format "󰂯"
+        format-disabled ""
+        format-connected "󰂱"
+        // click defaults to toggling the adapter power.
+        click-right "blueman-manager"
+    }
+    network {
+        format-wifi "󰤥"
+        format-ethernet "󰈀 wired"
+        format-disconnected "󰤮"
+        click "nm-connection-editor"
+    }
+    volume {
+        format "{icon} {volume}%"
+        format-muted "󰖁"
+        format-icons "󰕿" "󰖀" "󰕾"
+        click "wpctl set-mute @DEFAULT_SINK@ toggle"
+        click-right "pavucontrol"
+        scroll-up "wpctl set-volume @DEFAULT_SINK@ 5%+"
+        scroll-down "wpctl set-volume @DEFAULT_SINK@ 5%-"
+    }
+    microphone {
+        format "{format_source}"
+        format-source "󰍬"
+        format-source-muted "󰍭"
+        click "wpctl set-mute @DEFAULT_SOURCE@ toggle"
+    }
+    battery {
+        device "BAT0"
+        warning 30
+        critical 20
+        format "{icon} {capacity}%"
+        format-charging "󰂄 {capacity}%"
+        format-plugged "󰚥 {capacity}%"
+        format-full "󰁹 {capacity}%"
+        format-icons "󰂎" "󰁺" "󰁻" "󰁼" "󰁽" "󰁾" "󰁿" "󰂀" "󰂁" "󰂂" "󰁹"
+    }
+    backlight {
+        device "intel_backlight"
+        format "{icon}"
+        format-icons "󰃚" "󰃛" "󰃜" "󰃝" "󰃞" "󰃟" "󰃠"
+    }
+    mpris {
+        format "{player_icon} {title} - {artist}"
+        format-paused "{status_icon} {title} - {artist}"
+        max-length 18
+        player-icons {
+            default "󰝚"
+            spotify "󰓇"
+            firefox "󰗃"
+        }
+        status-icons {
+            paused "󰏤"
+        }
+    }
+    media-prev {
+        format "󰙣"
+        click "playerctl previous"
+    }
+    media-play {
+        format-playing ""
+        format-paused ""
+        click "playerctl play-pause"
+    }
+    media-next {
+        format "󰙡"
+        click "playerctl next"
+    }
+    tray {
+        icon-size 16
+        spacing 6
+    }
+    power {
+        format ""
+        // Point this to your power menu (rofi, wlogout, systemctl ...).
+        click "~/.config/waybar/Scripts/power-menu.sh"
+    }
 }
