@@ -39,29 +39,106 @@ impl Rgba {
     pub const fn with_alpha(self, a: u8) -> Self {
         Self { a, ..self }
     }
+
+    /// Linear interpolation between two colors (k = 0 -> self, k = 1 -> other).
+    pub fn lerp(self, other: Rgba, k: f32) -> Rgba {
+        let k = k.clamp(0.0, 1.0);
+        let l = |a: u8, b: u8| {
+            (a as f32 + (b as f32 - a as f32) * k)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Rgba {
+            r: l(self.r, other.r),
+            g: l(self.g, other.g),
+            b: l(self.b, other.b),
+            a: l(self.a, other.a),
+        }
+    }
+
+    /// Multiply RGB channels (clamped), keeping alpha.
+    pub fn scale(self, f: f32) -> Rgba {
+        let s = |c: u8| (c as f32 * f).round().clamp(0.0, 255.0) as u8;
+        Rgba {
+            r: s(self.r),
+            g: s(self.g),
+            b: s(self.b),
+            a: self.a,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Palette {
+    /// Bar panel background (graphite).
     pub bg: Rgba,
+    /// Primary text.
     pub fg: Rgba,
-    pub accent: Rgba,
-    pub urgent: Rgba,
+    /// Dimmed labels (e.g. "cpu", "ram").
     pub muted: Rgba,
+    /// Faint details.
+    pub faint: Rgba,
+    /// The single accent color everything else is derived from.
+    pub accent: Rgba,
+    /// Brightened accent for hot/critical states ("ember").
+    pub urgent: Rgba,
+    /// Good/charging state.
+    pub ok: Rgba,
+    /// Raised surface.
     pub surface: Rgba,
+    /// Brighter raised surface (gauge base).
+    pub surface_hi: Rgba,
+    /// 1px borders and separators.
+    pub border: Rgba,
+}
+
+impl Palette {
+    /// Graphite palette derived from one accent color (yami-style):
+    /// near-black panels subtly tinted by the accent, soft light text and a
+    /// single accent used for filled gauges and highlights.
+    pub fn graphite_from_accent(accent: Rgba) -> Self {
+        let a = Rgba::rgb(accent.r, accent.g, accent.b);
+        let mix = |base: u32, k: f32| {
+            let base = Rgba::rgb((base >> 16) as u8, (base >> 8) as u8, base as u8);
+            base.lerp(a, k)
+        };
+        let panel = mix(0x0e0c0c, 0.055);
+        Self {
+            bg: panel.with_alpha(245),
+            fg: mix(0xebe5e4, 0.05),
+            muted: mix(0x8c8282, 0.12),
+            faint: mix(0x5c5252, 0.10),
+            accent: a,
+            urgent: a.scale(1.3),
+            ok: Rgba::rgb(0x78, 0xc8, 0x78),
+            surface: mix(0x161313, 0.08),
+            surface_hi: mix(0x1f1b1b, 0.12),
+            border: panel.lerp(a, 0.3),
+        }
+    }
+
+    /// Empty gauge segment color.
+    pub fn gauge_empty(&self) -> Rgba {
+        self.surface_hi.lerp(self.border, 0.45)
+    }
+
+    /// 1px top highlight on filled gauge pixels.
+    pub fn gauge_highlight(&self, filled: Rgba) -> Rgba {
+        filled.lerp(Rgba::rgb(0xff, 0xff, 0xff), 0.35)
+    }
 }
 
 impl Default for Palette {
     fn default() -> Self {
-        Self {
-            bg: Rgba::rgb(0x0c, 0x14, 0x1b).with_alpha(235),
-            fg: Rgba::rgb(0xdb, 0xe3, 0xed),
-            accent: Rgba::rgb(0x8e, 0xcd, 0xf8),
-            urgent: Rgba::rgb(0xff, 0xae, 0xa4),
-            muted: Rgba::rgb(0x8b, 0x95, 0xa1),
-            surface: Rgba::rgb(0xff, 0xff, 0xff).with_alpha(28),
-        }
+        Self::graphite_from_accent(Rgba::rgb(0x8e, 0xcd, 0xf8))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Separator {
+    None,
+    Line,
+    Dot,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +151,10 @@ pub struct BarConfig {
     pub radius: f32,
     pub padding: f32,
     pub gap: f32,
+    /// 1px outline around the bar (0 disables it).
+    pub border_width: u32,
+    /// Thin separator drawn between modules inside a section.
+    pub separator: Separator,
     pub modules_left: Vec<String>,
     pub modules_center: Vec<String>,
     pub modules_right: Vec<String>,
@@ -83,16 +164,17 @@ pub struct BarConfig {
 impl Default for BarConfig {
     fn default() -> Self {
         Self {
-            height: 34,
-            margin_top: 6,
-            margin_sides: 8,
+            height: 30,
+            margin_top: 5,
+            margin_sides: 10,
             font: "JetBrainsMono Nerd Font".to_string(),
             font_size: 13.0,
-            radius: 12.0,
-            padding: 12.0,
+            radius: 5.0,
+            padding: 10.0,
             gap: 10.0,
+            border_width: 1,
+            separator: Separator::Line,
             modules_left: vec![
-                "workspaces".to_string(),
                 "cpu".to_string(),
                 "memory".to_string(),
                 "temperature".to_string(),
@@ -195,6 +277,16 @@ impl Config {
         };
         self.widgets.get(canonical).cloned().unwrap_or_default()
     }
+
+    /// Whether a module (e.g. "workspaces") is placed in any bar section.
+    pub fn has_module(&self, name: &str) -> bool {
+        self.bar
+            .modules_left
+            .iter()
+            .chain(&self.bar.modules_center)
+            .chain(&self.bar.modules_right)
+            .any(|m| m == name)
+    }
 }
 
 /// Default config location: $XDG_CONFIG_HOME/happy-shell/config.kdl
@@ -239,13 +331,22 @@ impl Config {
 }
 
 fn apply_palette(pal: &mut Palette, node: &KdlNode) -> Result<()> {
+    // Setting an accent rebuilds the graphite palette from it; explicit
+    // colours below then override whatever was derived.
+    if let Some(accent) = color_entry(node, "accent")? {
+        *pal = Palette::graphite_from_accent(accent);
+    }
     for (key, slot) in [
         ("bg", &mut pal.bg),
         ("fg", &mut pal.fg),
+        ("muted", &mut pal.muted),
+        ("faint", &mut pal.faint),
         ("accent", &mut pal.accent),
         ("urgent", &mut pal.urgent),
-        ("muted", &mut pal.muted),
+        ("ok", &mut pal.ok),
         ("surface", &mut pal.surface),
+        ("surface-hi", &mut pal.surface_hi),
+        ("border", &mut pal.border),
     ] {
         if let Some(c) = color_entry(node, key)? {
             *slot = c;
@@ -360,6 +461,17 @@ fn apply_bar(bar: &mut BarConfig, node: &KdlNode) -> Result<()> {
     }
     if let Some(v) = f32_entry(node, "gap")? {
         bar.gap = v.max(0.0);
+    }
+    if let Some(v) = u32_entry(node, "border-width")? {
+        bar.border_width = v.min(8);
+    }
+    if let Some(v) = string_entry(node, "separator")? {
+        bar.separator = match v.as_str() {
+            "none" => Separator::None,
+            "dot" | "dots" => Separator::Dot,
+            "line" => Separator::Line,
+            other => bail!("separator must be \"none\", \"line\" or \"dot\", got {other:?}"),
+        };
     }
     if let Some(v) = string_entry(node, "clock-format")? {
         bar.clock_format = v;
@@ -481,7 +593,11 @@ mod tests {
         let cfg = Config::parse(src).unwrap();
         assert_eq!(cfg.palette.bg, Rgba::rgb(0x11, 0x22, 0x33).with_alpha(0xcc));
         assert_eq!(cfg.palette.accent, Rgba::rgb(255, 0, 0));
-        assert_eq!(cfg.palette.fg, Palette::default().fg);
+        // fg was not set: it comes from the graphite palette derived from the accent.
+        assert_eq!(
+            cfg.palette.fg,
+            Palette::graphite_from_accent(Rgba::rgb(255, 0, 0)).fg
+        );
         assert_eq!(cfg.bar.height, 40);
         assert_eq!(cfg.bar.font_size, 15.0);
         assert_eq!(cfg.bar.radius, 8.5);
@@ -528,6 +644,38 @@ mod tests {
         assert_eq!(icons.get("spotify").map(String::as_str), Some("S"));
         // unknown widget falls back to empty defaults
         assert_eq!(cfg.widget("nope").s("format"), None);
+    }
+
+    #[test]
+    fn palette_is_derived_from_accent() {
+        let ice = Palette::graphite_from_accent(Rgba::rgb(0x8e, 0xcd, 0xf8));
+        let warm = Palette::graphite_from_accent(Rgba::rgb(0xf8, 0x8e, 0x5c));
+        // Graphite panels stay dark; text stays light.
+        assert!(ice.bg.r < 40 && ice.bg.g < 40 && ice.bg.b < 40);
+        assert!(ice.fg.r > 200);
+        // The panel picks up a hint of the accent hue.
+        assert!(ice.bg.b > ice.bg.r);
+        assert!(warm.bg.r > warm.bg.b);
+        // Border is clearly visible against the panel.
+        assert!(ice.border.b > ice.bg.b);
+        // Derived colors differ between accents.
+        assert_ne!(ice.border, warm.border);
+        // Parsing an accent-only palette yields the same result.
+        let cfg = Config::parse("palette {\n accent \"#8ecdf8\"\n}").unwrap();
+        assert_eq!(cfg.palette.accent, ice.accent);
+        assert_eq!(cfg.palette.border, ice.border);
+    }
+
+    #[test]
+    fn bar_parses_border_separator_and_defaults_without_workspaces() {
+        let cfg = Config::parse(r##"bar { border-width 2; separator "dot" }"##).unwrap();
+        assert_eq!(cfg.bar.border_width, 2);
+        assert_eq!(cfg.bar.separator, Separator::Dot);
+        let defaults = Config::default();
+        assert!(!defaults.has_module("workspaces"));
+        assert!(defaults.has_module("cpu"));
+        assert!(defaults.has_module("tray"));
+        assert!(Config::parse("bar { separator \"nope\" }").is_err());
     }
 
     #[test]

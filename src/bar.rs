@@ -1,7 +1,7 @@
 use cosmic_text::Weight;
 use niri_ipc::Workspace;
 
-use crate::config::{Config, Rgba, WidgetCfg};
+use crate::config::{Config, Rgba, Separator, WidgetCfg};
 use crate::niri;
 use crate::render::Renderer;
 use crate::state::{BatteryStatus, NetworkKind, PlaybackStatus, Widgets};
@@ -9,11 +9,20 @@ use crate::state::{BatteryStatus, NetworkKind, PlaybackStatus, Widgets};
 const WS_PAD: f32 = 7.0;
 const WS_GAP: f32 = 3.0;
 
-// Default formats/icons, kept compatible with the original waybar setup.
-const CPU_FMT: &str = " {usage}%";
-const MEM_FMT: &str = " {used:0.1f}G";
-const TEMP_FMT: &str = " {temperatureC}°C";
-const TEMP_CRIT_FMT: &str = " {temperatureC}°C";
+// Yami-style block gauges (6 segments of 8px slots with 2px gaps = 48x10).
+const GAUGE_SEG_W: f32 = 8.0;
+const GAUGE_GAP: f32 = 2.0;
+const GAUGE_HEIGHT: f32 = 10.0;
+/// Horizontal space between a gauge and the text next to it.
+const GAUGE_TEXT_GAP: f32 = 6.0;
+const SEPARATOR_LINE_HEIGHT: f32 = 12.0;
+const SEPARATOR_DOT: f32 = 2.0;
+
+// Default formats: graphite + block gauges for system stats, icons elsewhere.
+const CPU_FMT: &str = "cpu {gauge} {usage}%";
+const MEM_FMT: &str = "ram {gauge} {used:0.1f}G";
+const TEMP_FMT: &str = "temp {gauge} {temperatureC}°C";
+const TEMP_CRIT_FMT: &str = "temp {gauge} {temperatureC}°C";
 const BT_FMT: &str = "󰂯";
 const BT_CONNECTED_FMT: &str = "󰂱";
 const NET_WIFI: &str = "󰤥";
@@ -100,10 +109,32 @@ struct Ctx<'a> {
     clock: &'a str,
 }
 
-struct Run {
-    text: String,
-    color: Rgba,
-    weight: Weight,
+enum Run {
+    Text {
+        text: String,
+        color: Rgba,
+        weight: Weight,
+    },
+    /// Fixed horizontal gap in pixels.
+    Space(f32),
+    /// Pixel block gauge (yami-style segmented bar).
+    Gauge {
+        fraction: f32,
+        segments: usize,
+        filled: Rgba,
+        empty: Rgba,
+        highlight: Rgba,
+    },
+}
+
+impl Run {
+    fn text(text: String, color: Rgba, weight: Weight) -> Self {
+        Run::Text {
+            text,
+            color,
+            weight,
+        }
+    }
 }
 
 struct WidgetContent {
@@ -135,38 +166,54 @@ pub fn draw_bar(
     let center = build_section(renderer, &ctx, &bar.modules_center);
     let right = build_section(renderer, &ctx, &bar.modules_right);
 
-    // Bar background (rounded; corners stay transparent).
+    // Graphite panel with a crisp 1px outline.
     renderer.fill_round_rect(0.0, 0.0, width, height, bar.radius, cfg.palette.bg);
+    if bar.border_width > 0 {
+        renderer.stroke_round_rect(
+            0.0,
+            0.0,
+            width,
+            height,
+            bar.radius,
+            bar.border_width as f32,
+            cfg.palette.border,
+        );
+    }
 
     let pad = bar.padding;
     let mut x = pad;
     draw_section(renderer, &ctx, &left, &mut x, height, &mut hits);
 
-    let center_w = section_width(&center, bar.gap);
+    let center_w = section_width(&center, cfg);
     let mut x = ((width - center_w) / 2.0).max(pad);
     draw_section(renderer, &ctx, &center, &mut x, height, &mut hits);
 
-    let right_w = section_width(&right, bar.gap);
+    let right_w = section_width(&right, cfg);
     let mut x = (width - pad - right_w).max(pad);
     draw_section(renderer, &ctx, &right, &mut x, height, &mut hits);
 
     hits
 }
 
-/// A module laid out (and text-shaped) for the current frame.
-enum BuiltModule {
-    Workspaces(Vec<WsItem>, f32),
-    Tray(f32),
-    Content(WidgetContent, f32),
+enum ModuleKind {
+    Workspaces(Vec<WsItem>),
+    Tray,
+    Content(WidgetContent),
 }
 
-impl BuiltModule {
-    fn width(&self) -> f32 {
-        match self {
-            BuiltModule::Workspaces(_, w) | BuiltModule::Tray(w) | BuiltModule::Content(_, w) => *w,
-        }
-    }
+/// A module laid out (and text-shaped) for the current frame.
+struct BuiltModule {
+    name: String,
+    kind: ModuleKind,
+    width: f32,
 }
+
+/// Transport buttons hug the media widget: tight gap and no separator.
+fn attaches_to_previous(name: &str) -> bool {
+    matches!(name, "media-prev" | "media-play" | "media-next")
+}
+
+const TIGHT_GAP: f32 = 5.0;
 
 fn build_section(renderer: &mut Renderer, ctx: &Ctx, names: &[String]) -> Vec<BuiltModule> {
     names
@@ -176,38 +223,129 @@ fn build_section(renderer: &mut Renderer, ctx: &Ctx, names: &[String]) -> Vec<Bu
 }
 
 fn build_module(renderer: &mut Renderer, ctx: &Ctx, name: &str) -> Option<BuiltModule> {
-    match name {
+    let (kind, width) = match name {
         "workspaces" => {
             let items = measure_workspaces(renderer, ctx);
             let width = ws_total(&items);
-            (width > 0.0).then_some(BuiltModule::Workspaces(items, width))
+            (ModuleKind::Workspaces(items), width)
         }
-        "tray" => {
-            let width = tray_width(ctx);
-            (width > 0.0).then_some(BuiltModule::Tray(width))
-        }
+        "tray" => (ModuleKind::Tray, tray_width(ctx)),
         _ => {
             let content = widget_content(ctx, name)?;
             let width = content_width(renderer, ctx, &content);
-            (width > 0.0).then_some(BuiltModule::Content(content, width))
+            (ModuleKind::Content(content), width)
+        }
+    };
+    (width > 0.0).then(|| BuiltModule {
+        name: name.to_string(),
+        kind,
+        width,
+    })
+}
+
+fn gauge_width(segments: usize) -> f32 {
+    segments as f32 * GAUGE_SEG_W
+}
+
+fn separator_width(cfg: &Config) -> f32 {
+    match cfg.bar.separator {
+        Separator::None => 0.0,
+        Separator::Line => 1.0,
+        Separator::Dot => SEPARATOR_DOT,
+    }
+}
+
+/// Space between two modules inside a section: gap + separator + gap.
+fn module_spacing(cfg: &Config) -> f32 {
+    2.0 * cfg.bar.gap + separator_width(cfg)
+}
+
+fn spacing_before(modules: &[BuiltModule], index: usize, cfg: &Config) -> f32 {
+    if index == 0 {
+        return 0.0;
+    }
+    if attaches_to_previous(&modules[index].name) {
+        TIGHT_GAP
+    } else {
+        module_spacing(cfg)
+    }
+}
+
+fn section_width(modules: &[BuiltModule], cfg: &Config) -> f32 {
+    let mut total = 0.0;
+    for (i, module) in modules.iter().enumerate() {
+        total += module.width + spacing_before(modules, i, cfg);
+    }
+    total
+}
+
+fn run_width(renderer: &mut Renderer, ctx: &Ctx, run: &Run) -> f32 {
+    match run {
+        Run::Text { text, weight, .. } => {
+            renderer.measure_text(text, ctx.cfg.bar.font_size, *weight)
+        }
+        Run::Space(w) => *w,
+        Run::Gauge { segments, .. } => gauge_width(*segments),
+    }
+}
+
+fn content_width(renderer: &mut Renderer, ctx: &Ctx, content: &WidgetContent) -> f32 {
+    content
+        .runs
+        .iter()
+        .map(|run| run_width(renderer, ctx, run))
+        .sum()
+}
+
+fn draw_separator(renderer: &mut Renderer, cfg: &Config, x: f32, height: f32) {
+    match cfg.bar.separator {
+        Separator::None => {}
+        Separator::Line => {
+            let h = SEPARATOR_LINE_HEIGHT.min(height - 8.0).max(2.0);
+            let y = ((height - h) / 2.0).round();
+            renderer.fill_rect(x, y, 1.0, h, cfg.palette.border);
+        }
+        Separator::Dot => {
+            let y = ((height - SEPARATOR_DOT) / 2.0).round();
+            renderer.fill_rect(x, y, SEPARATOR_DOT, SEPARATOR_DOT, cfg.palette.faint);
         }
     }
 }
 
-fn section_width(modules: &[BuiltModule], gap: f32) -> f32 {
-    if modules.is_empty() {
-        return 0.0;
+/// Draw a segmented pixel gauge. Each segment fills partially; filled pixels
+/// get a 1px top highlight, like yami's bar gauges.
+#[allow(clippy::too_many_arguments)]
+fn draw_gauge(
+    renderer: &mut Renderer,
+    x: f32,
+    height: f32,
+    fraction: f32,
+    segments: usize,
+    filled: Rgba,
+    empty: Rgba,
+    highlight: Rgba,
+) {
+    if segments == 0 {
+        return;
     }
-    modules.iter().map(BuiltModule::width).sum::<f32>() + gap * (modules.len() - 1) as f32
-}
-
-fn content_width(renderer: &mut Renderer, ctx: &Ctx, content: &WidgetContent) -> f32 {
-    let font_size = ctx.cfg.bar.font_size;
-    content
-        .runs
-        .iter()
-        .map(|run| renderer.measure_text(&run.text, font_size, run.weight))
-        .sum()
+    let total = gauge_width(segments);
+    let usable = total - GAUGE_GAP * (segments as f32 - 1.0);
+    let base = (usable / segments as f32).floor();
+    let rem = (usable - base * segments as f32).round() as usize;
+    let y = ((height - GAUGE_HEIGHT) / 2.0).round();
+    let value = fraction.clamp(0.0, 1.0);
+    let mut cx = x;
+    for i in 0..segments {
+        let cw = base + if i < rem { 1.0 } else { 0.0 };
+        renderer.fill_rect(cx, y, cw, GAUGE_HEIGHT, empty);
+        let amount = (value * segments as f32 - i as f32).clamp(0.0, 1.0);
+        let fw = (cw * amount).round();
+        if fw > 0.0 {
+            renderer.fill_rect(cx, y, fw, GAUGE_HEIGHT, filled);
+            renderer.fill_rect(cx, y, fw, 1.0, highlight);
+        }
+        cx += cw + GAUGE_GAP;
+    }
 }
 
 fn draw_section(
@@ -220,22 +358,26 @@ fn draw_section(
 ) {
     for (i, module) in modules.iter().enumerate() {
         if i > 0 {
-            *x += ctx.cfg.bar.gap;
+            if attaches_to_previous(&module.name) {
+                *x += TIGHT_GAP;
+            } else {
+                *x += ctx.cfg.bar.gap;
+                draw_separator(renderer, ctx.cfg, *x, height);
+                *x += separator_width(ctx.cfg) + ctx.cfg.bar.gap;
+            }
         }
-        match module {
-            BuiltModule::Workspaces(items, w) => {
+        match &module.kind {
+            ModuleKind::Workspaces(items) => {
                 draw_workspaces(renderer, ctx, items, *x, height, hits);
-                *x += *w;
             }
-            BuiltModule::Tray(w) => {
+            ModuleKind::Tray => {
                 draw_tray(renderer, ctx, *x, height, hits);
-                *x += *w;
             }
-            BuiltModule::Content(content, w) => {
+            ModuleKind::Content(content) => {
                 draw_content(renderer, ctx, content, *x, height, hits);
-                *x += *w;
             }
         }
+        *x += module.width;
     }
 }
 
@@ -251,7 +393,28 @@ fn draw_content(
     let ty = (height - renderer.line_height(font_size)) / 2.0;
     let mut cx = x;
     for run in &content.runs {
-        cx += renderer.draw_text(cx, ty, &run.text, font_size, run.weight, run.color);
+        match run {
+            Run::Text {
+                text,
+                color,
+                weight,
+            } => {
+                cx += renderer.draw_text(cx, ty, text, font_size, *weight, *color);
+            }
+            Run::Space(w) => cx += *w,
+            Run::Gauge {
+                fraction,
+                segments,
+                filled,
+                empty,
+                highlight,
+            } => {
+                draw_gauge(
+                    renderer, cx, height, *fraction, *segments, *filled, *empty, *highlight,
+                );
+                cx += gauge_width(*segments);
+            }
+        }
     }
     let w = cx - x;
     if w > 0.0 && !content.actions.is_empty() {
@@ -270,13 +433,79 @@ fn one(text: String, color: Rgba, actions: HitActions) -> Option<WidgetContent> 
         return None;
     }
     Some(WidgetContent {
-        runs: vec![Run {
-            text,
-            color,
-            weight: Weight::NORMAL,
-        }],
+        runs: vec![Run::text(text, color, Weight::NORMAL)],
         actions,
     })
+}
+
+struct GaugeValue {
+    fraction: f32,
+    segments: usize,
+    filled: Rgba,
+}
+
+/// Build a widget from a format template that may contain `{gauge}`.
+/// Text before the gauge is drawn dimmed (label), the gauge in the middle and
+/// the text after it as the value.
+fn content_with_gauge(
+    ctx: &Ctx,
+    tpl: &str,
+    vars: &[(&str, String)],
+    gauge: Option<GaugeValue>,
+    value_color: Rgba,
+    actions: HitActions,
+) -> Option<WidgetContent> {
+    let pal = &ctx.cfg.palette;
+    let mut runs: Vec<Run> = Vec::new();
+    match (tpl.split_once("{gauge}"), gauge) {
+        (Some((prefix, suffix)), Some(g)) => {
+            let label = render_template(prefix.trim_end(), vars);
+            if !label.is_empty() {
+                runs.push(Run::text(label, pal.muted, Weight::NORMAL));
+                runs.push(Run::Space(GAUGE_TEXT_GAP));
+            }
+            runs.push(Run::Gauge {
+                fraction: g.fraction,
+                segments: g.segments,
+                filled: g.filled,
+                empty: pal.gauge_empty(),
+                highlight: pal.gauge_highlight(g.filled),
+            });
+            let value = render_template(suffix.trim_start(), vars);
+            if !value.is_empty() {
+                runs.push(Run::Space(GAUGE_TEXT_GAP));
+                runs.push(Run::text(value, value_color, Weight::NORMAL));
+            }
+        }
+        (Some(_), None) => {
+            // Gauge disabled (or zero segments): fall back to plain text.
+            let plain = tpl.replace("{gauge}", "");
+            let text = render_template(&plain, vars)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if text.is_empty() {
+                return None;
+            }
+            runs.push(Run::text(text, value_color, Weight::NORMAL));
+        }
+        (None, _) => {
+            let text = render_template(tpl, vars);
+            if text.is_empty() {
+                return None;
+            }
+            runs.push(Run::text(text, value_color, Weight::NORMAL));
+        }
+    }
+    if runs.is_empty() {
+        None
+    } else {
+        Some(WidgetContent { runs, actions })
+    }
+}
+
+fn gauge_segments(wc: &WidgetCfg, default: i64) -> usize {
+    wc.i_or("gauge", default).clamp(0, 32) as usize
 }
 
 fn action_or(wc: &WidgetCfg, key: &str, default: Option<Action>) -> Option<Action> {
@@ -424,40 +653,75 @@ fn widget_content(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
 
     match name {
         "cpu" => {
-            let text = render_template(
+            let usage = w.sys.cpu_usage;
+            let hot = usage >= 90;
+            let segments = gauge_segments(&wc, 6);
+            let gauge = (segments > 0).then(|| GaugeValue {
+                fraction: usage as f32 / 100.0,
+                segments,
+                filled: if hot { urgent } else { accent },
+            });
+            content_with_gauge(
+                ctx,
                 &wc.s_or("format", CPU_FMT),
-                &[("usage", w.sys.cpu_usage.to_string())],
-            );
-            one(text, fg, actions)
+                &[("usage", usage.to_string())],
+                gauge,
+                if hot { urgent } else { fg },
+                actions,
+            )
         }
         "memory" => {
             let used_gb = w.sys.mem_used as f64 / 1_073_741_824.0;
             let total_gb = w.sys.mem_total as f64 / 1_073_741_824.0;
-            let pct = if total_gb > 0.0 {
-                used_gb / total_gb * 100.0
+            let fraction = if total_gb > 0.0 {
+                used_gb / total_gb
             } else {
                 0.0
             };
-            let text = render_template(
+            let pct = fraction * 100.0;
+            let hot = pct >= 90.0;
+            let segments = gauge_segments(&wc, 6);
+            let gauge = (segments > 0).then(|| GaugeValue {
+                fraction: fraction as f32,
+                segments,
+                filled: if hot { urgent } else { accent },
+            });
+            content_with_gauge(
+                ctx,
                 &wc.s_or("format", MEM_FMT),
                 &[
                     ("used", used_gb.to_string()),
                     ("total", total_gb.to_string()),
                     ("percentage", format!("{pct:.0}")),
                 ],
-            );
-            one(text, fg, actions)
+                gauge,
+                if hot { urgent } else { fg },
+                actions,
+            )
         }
         "temperature" => {
             let temp = w.sys.temp_c?;
             let critical = wc.i_or("critical-threshold", 80) as i32;
-            let (tpl, color) = if temp >= critical {
-                (wc.s_or("format-critical", TEMP_CRIT_FMT), urgent)
+            let hot = temp >= critical;
+            let segments = gauge_segments(&wc, 6);
+            let gauge = (segments > 0).then(|| GaugeValue {
+                fraction: (temp as f32 / 100.0).clamp(0.0, 1.0),
+                segments,
+                filled: if hot { urgent } else { accent },
+            });
+            let tpl = if hot {
+                wc.s_or("format-critical", TEMP_CRIT_FMT)
             } else {
-                (wc.s_or("format", TEMP_FMT), fg)
+                wc.s_or("format", TEMP_FMT)
             };
-            let text = render_template(&tpl, &[("temperatureC", temp.to_string())]);
-            one(text, color, actions)
+            content_with_gauge(
+                ctx,
+                &tpl,
+                &[("temperatureC", temp.to_string())],
+                gauge,
+                if hot { urgent } else { fg },
+                actions,
+            )
         }
         "bluetooth" => {
             let bt = &w.bluetooth;
@@ -508,16 +772,36 @@ fn widget_content(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
         }
         "volume" | "pulseaudio" => {
             let audio = &w.audio;
+            let segments = gauge_segments(&wc, 0);
+            let gauge = (segments > 0).then(|| GaugeValue {
+                fraction: if audio.sink_muted {
+                    0.0
+                } else {
+                    audio.sink_volume as f32 / 100.0
+                },
+                segments,
+                filled: accent,
+            });
             if audio.sink_muted {
-                return one(wc.s_or("format-muted", VOL_MUTED), muted, actions);
+                return content_with_gauge(
+                    ctx,
+                    &wc.s_or("format-muted", VOL_MUTED),
+                    &[],
+                    gauge,
+                    muted,
+                    actions,
+                );
             }
             let icons = wc.list_or("format-icons", VOL_ICONS);
             let icon = pick_icon(&icons, audio.sink_volume as usize);
-            let text = render_template(
+            content_with_gauge(
+                ctx,
                 &wc.s_or("format", VOL_FMT),
                 &[("icon", icon), ("volume", audio.sink_volume.to_string())],
-            );
-            one(text, fg, actions)
+                gauge,
+                fg,
+                actions,
+            )
         }
         "microphone" | "pulseaudio#microphone" => {
             let muted_icon = wc.s_or("format-source-muted", MIC_MUTED);
@@ -559,7 +843,18 @@ fn widget_content(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
                     (wc.s_or("format", BAT_FMT), color)
                 }
             };
-            let text = render_template(
+            let segments = gauge_segments(&wc, 0);
+            let gauge = (segments > 0).then(|| GaugeValue {
+                fraction: bat.capacity as f32 / 100.0,
+                segments,
+                filled: match bat.status {
+                    BatteryStatus::Charging => pal.ok,
+                    _ if color == urgent => urgent,
+                    _ => accent,
+                },
+            });
+            content_with_gauge(
+                ctx,
                 &tpl,
                 &[
                     ("icon", icon),
@@ -567,18 +862,29 @@ fn widget_content(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
                     ("timeTo", time.clone()),
                     ("time", time),
                 ],
-            );
-            one(text, color, actions)
+                gauge,
+                color,
+                actions,
+            )
         }
         "backlight" => {
             let pct = w.sys.backlight_percent?;
             let icons = wc.list_or("format-icons", BL_ICONS);
             let icon = pick_icon(&icons, pct as usize);
-            let text = render_template(
+            let segments = gauge_segments(&wc, 0);
+            let gauge = (segments > 0).then(|| GaugeValue {
+                fraction: pct as f32 / 100.0,
+                segments,
+                filled: accent,
+            });
+            content_with_gauge(
+                ctx,
                 &wc.s_or("format", "{icon}"),
                 &[("icon", icon), ("percent", pct.to_string())],
-            );
-            one(text, fg, actions)
+                gauge,
+                fg,
+                actions,
+            )
         }
         "clock" => one(ctx.clock.to_string(), fg, actions),
         "mpris" => {
@@ -621,25 +927,17 @@ fn widget_content(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
             );
             let mut runs = Vec::new();
             if !icon.is_empty() && rendered.starts_with(&icon) {
-                runs.push(Run {
-                    text: icon.clone(),
-                    color: if paused { muted } else { accent },
-                    weight: Weight::NORMAL,
-                });
+                runs.push(Run::text(
+                    icon.clone(),
+                    if paused { muted } else { accent },
+                    Weight::NORMAL,
+                ));
                 let rest = &rendered[icon.len()..];
                 if !rest.is_empty() {
-                    runs.push(Run {
-                        text: rest.to_string(),
-                        color: fg,
-                        weight: Weight::NORMAL,
-                    });
+                    runs.push(Run::text(rest.to_string(), fg, Weight::NORMAL));
                 }
             } else {
-                runs.push(Run {
-                    text: rendered,
-                    color: fg,
-                    weight: Weight::NORMAL,
-                });
+                runs.push(Run::text(rendered, fg, Weight::NORMAL));
             }
             if runs.is_empty() {
                 return None;
@@ -908,7 +1206,9 @@ mod tests {
 
     #[test]
     fn layout_produces_hits_for_every_workspace() {
-        let cfg = Config::default();
+        // Workspaces are optional: add the module explicitly for this test.
+        let mut cfg = Config::default();
+        cfg.bar.modules_left.insert(0, "workspaces".to_string());
         let mut renderer = Renderer::new(&cfg.bar.font);
         let widgets = widgets_with_everything();
         let wss = [ws(10, 1, true), ws(11, 2, false)];
@@ -988,7 +1288,14 @@ mod tests {
             "mpris",
         )
         .unwrap();
-        let text: String = content.runs.iter().map(|r| r.text.as_str()).collect();
+        let text: String = content
+            .runs
+            .iter()
+            .filter_map(|r| match r {
+                Run::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
         assert!(text.contains('…'));
         assert!(content.actions.is_empty());
 
@@ -1008,7 +1315,50 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_disabled_hides_widget() {
+    fn gauge_is_rendered_with_label_and_value_runs() {
+        let cfg = Config::default();
+        let widgets = widgets_with_everything();
+        let ctx = Ctx {
+            cfg: &cfg,
+            widgets: &widgets,
+            workspaces: &[],
+            clock: "12:34",
+        };
+        let content = widget_content(&ctx, "cpu").unwrap();
+        assert!(
+            matches!(&content.runs[0], Run::Text { text, color, .. } if text == "cpu" && *color == cfg.palette.muted)
+        );
+        assert!(matches!(&content.runs[1], Run::Space(_)));
+        assert!(
+            matches!(&content.runs[2], Run::Gauge { segments: 6, fraction, .. } if (*fraction - 0.14).abs() < 1e-6)
+        );
+        assert!(matches!(&content.runs[3], Run::Space(_)));
+        assert!(
+            matches!(&content.runs[4], Run::Text { text, color, .. } if text == "14%" && *color == cfg.palette.fg)
+        );
+        assert_eq!(gauge_width(6), 48.0);
+
+        // Disabling the gauge via config falls back to plain text.
+        let mut plain = cfg.clone();
+        plain.widgets.insert(
+            "cpu".to_string(),
+            WidgetCfg {
+                ints: [("gauge".to_string(), 0)].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        let ctx = Ctx {
+            cfg: &plain,
+            widgets: &widgets,
+            workspaces: &[],
+            clock: "12:34",
+        };
+        let content = widget_content(&ctx, "cpu").unwrap();
+        assert!(matches!(&content.runs[0], Run::Text { text, .. } if text == "cpu 14%"));
+    }
+
+    #[test]
+    fn bluetooth_disabled_widget_hidden() {
         let cfg = Config::default();
         let widgets = Widgets::default();
         let ctx = Ctx {

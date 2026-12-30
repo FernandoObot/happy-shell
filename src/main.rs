@@ -104,6 +104,7 @@ fn run(config_path: Option<&Path>) -> Result<()> {
     let registry_state = RegistryState::new(&globals);
 
     let tray_icon_size = app_tray_icon_size(&config);
+    let show_workspaces = config.has_module("workspaces");
     let renderer = Renderer::new(&bar.font);
     let mut app = App::new(
         conn.clone(),
@@ -152,17 +153,19 @@ fn run(config_path: Option<&Path>) -> Result<()> {
         })
         .map_err(|err| anyhow!("failed to insert update channel: {err:?}"))?;
 
-    // niri IPC events (workspaces, ...).
-    let (niri_tx, niri_rx) = channel::channel::<niri_ipc::Event>();
-    niri::spawn_event_thread(niri_tx);
-    handle
-        .insert_source(niri_rx, |event, _, app: &mut App| {
-            if let channel::Event::Msg(event) = event {
-                app.on_niri_event(event);
-                app.redraw_if_dirty();
-            }
-        })
-        .map_err(|err| anyhow!("failed to insert niri channel: {err:?}"))?;
+    // niri IPC events (workspaces) — only needed when that module is shown.
+    if show_workspaces {
+        let (niri_tx, niri_rx) = channel::channel::<niri_ipc::Event>();
+        niri::spawn_event_thread(niri_tx);
+        handle
+            .insert_source(niri_rx, |event, _, app: &mut App| {
+                if let channel::Event::Msg(event) = event {
+                    app.on_niri_event(event);
+                    app.redraw_if_dirty();
+                }
+            })
+            .map_err(|err| anyhow!("failed to insert niri channel: {err:?}"))?;
+    }
 
     // 1 Hz tick for the clock (and future polling widgets).
     let timer = Timer::from_duration(Duration::from_secs(1));

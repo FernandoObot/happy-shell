@@ -1,31 +1,43 @@
 // happy-shell configuration
 // Copy to ~/.config/happy-shell/config.kdl (or pass --config <path>).
-// Colors are "#rrggbb" or "#rrggbbaa" (last byte is opacity).
+//
+// Design: graphite panels derived from ONE accent colour, crisp 1px borders,
+// thin separators and pixel block gauges (inspired by yami).
 
 palette {
-    bg "#0c141bee"
-    fg "#dbe3ed"
+    // Everything else (panels, text, border, muted tones, ember) is derived
+    // from this single accent. Set any other key below to override a tone.
     accent "#8ecdf8"
-    urgent "#ffaea4"
-    muted "#8b95a1"
-    surface "#ffffff1c"
+    // bg "#151719f5"        // bar panel
+    // fg "#e6e4e5"          // values / primary text
+    // muted "#8c8b90"       // dim labels ("cpu", "ram")
+    // faint "#615e63"       // dots and faint details
+    // urgent "#b9ffff"      // ember: hot/critical states
+    // ok "#78c878"          // charging / good states
+    // surface "#202225"     // raised surface
+    // surface-hi "#2c3036"  // gauge empty base
+    // border "#394e5c"      // 1px outline and separators
 }
 
 bar {
-    height 34
-    margin-top 6
-    margin-sides 8
-    font "JetBrainsMono Nerd Font"
-    font-size 13
-    radius 12
-    padding 12
+    height 30
+    margin-top 5
+    margin-sides 10
+    // Pixel font with Nerd Font icons (Terminess Nerd Font Mono, OFL).
+    // Falls back to your system default if not installed.
+    font "Terminess Nerd Font Mono"
+    font-size 14
+    radius 5
+    padding 10
     gap 10
+    border-width 1        // 1px outline around the bar (0 disables)
+    separator "line"      // "line", "dot" or "none" between modules
 
     // Modules from left to right in each section.
-    // Available: workspaces, clock, cpu, memory, temperature, tray, bluetooth,
-    // network, mpris, media-prev, media-play, media-next, volume, microphone,
-    // backlight, battery, power.
-    modules-left "workspaces" "cpu" "memory" "temperature" "tray"
+    // Available: cpu, memory, temperature, tray, bluetooth, clock, network,
+    // mpris, media-prev, media-play, media-next, volume, microphone,
+    // backlight, battery, power, workspaces (optional, off by default).
+    modules-left "cpu" "memory" "temperature" "tray"
     modules-center "bluetooth" "clock" "network"
     modules-right "mpris" "media-prev" "media-play" "media-next" "microphone" "volume" "backlight" "battery" "power"
 
@@ -35,24 +47,29 @@ bar {
 
 // Per-widget options. Every option shown here is also the built-in default
 // (except click actions for "power"). Placeholders:
-//   {usage} {used} {total} {percentage} {temperatureC} {icon} {capacity}
-//   {volume} {title} {artist} {player_icon} {status_icon} {essid} {format_source}
+//   {gauge} {usage} {used} {total} {percentage} {temperatureC} {icon}
+//   {capacity} {volume} {title} {artist} {player_icon} {status_icon}
+//   {essid} {name} {format_source} {percent}
 // Precision specs like {used:0.1f} are supported too.
+// {gauge} renders the pixel block meter (segments set by `gauge N`, 0 hides it).
 modules {
     cpu {
-        format " {usage}%"
+        format "cpu {gauge} {usage}%"
+        gauge 6
         interval 2
         click-right "kitty -e btop"
     }
     memory {
-        format " {used:0.1f}G"
+        format "ram {gauge} {used:0.1f}G"
+        gauge 6
         click-right "kitty -e btop"
     }
     temperature {
         thermal-zone 3
         critical-threshold 80
-        format " {temperatureC}°C"
-        format-critical " {temperatureC}°C"
+        format "temp {gauge} {temperatureC}°C"
+        format-critical "temp {gauge} {temperatureC}°C"
+        gauge 6
         click-right "kitty -e btop"
     }
     bluetooth {
@@ -72,6 +89,7 @@ modules {
         format "{icon} {volume}%"
         format-muted "󰖁"
         format-icons "󰕿" "󰖀" "󰕾"
+        gauge 0
         click "wpctl set-mute @DEFAULT_SINK@ toggle"
         click-right "pavucontrol"
         scroll-up "wpctl set-volume @DEFAULT_SINK@ 5%+"
@@ -92,11 +110,13 @@ modules {
         format-plugged "󰚥 {capacity}%"
         format-full "󰁹 {capacity}%"
         format-icons "󰂎" "󰁺" "󰁻" "󰁼" "󰁽" "󰁾" "󰁿" "󰂀" "󰂁" "󰂂" "󰁹"
+        gauge 0
     }
     backlight {
         device "intel_backlight"
         format "{icon}"
         format-icons "󰃚" "󰃛" "󰃜" "󰃝" "󰃞" "󰃟" "󰃠"
+        gauge 0
     }
     mpris {
         format "{player_icon} {title} - {artist}"

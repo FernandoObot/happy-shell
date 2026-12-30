@@ -77,6 +77,62 @@ impl Renderer {
         );
     }
 
+    /// Fill a crisp (non-antialiased) axis-aligned rectangle.
+    pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgba) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(tiny_skia::Color::from_rgba8(
+            color.r, color.g, color.b, color.a,
+        ));
+        paint.anti_alias = false;
+        self.pixmap
+            .fill_rect(rect, &paint, Transform::identity(), None);
+    }
+
+    /// Stroke a rounded-rectangle outline (used for the bar's 1px border).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_round_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        width: f32,
+        color: Rgba,
+    ) {
+        if width <= 0.0 || w <= width || h <= width {
+            return;
+        }
+        let inset = width / 2.0;
+        let Some(path) = rounded_rect_path(
+            x + inset,
+            y + inset,
+            w - width,
+            h - width,
+            (radius - inset).max(0.0),
+        ) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(tiny_skia::Color::from_rgba8(
+            color.r, color.g, color.b, color.a,
+        ));
+        paint.anti_alias = true;
+        let stroke = tiny_skia::Stroke {
+            width,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Default::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
     /// Draw an already-sized icon pixmap at integer coordinates (source-over).
     pub fn draw_pixmap(&mut self, src: &Pixmap, x: i32, y: i32) {
         let paint = tiny_skia::PixmapPaint {
