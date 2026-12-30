@@ -1,238 +1,139 @@
 # happy-shell
 
-[github.com/FernandoObot/happy-shell](https://github.com/FernandoObot/happy-shell)
+[![Rust](https://img.shields.io/badge/rust-2024-a8a29c?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![niri](https://img.shields.io/badge/niri-26.04+-8ecdf8)](https://github.com/YaLTeR/niri)
+[![Wayland](https://img.shields.io/badge/Wayland-layer--shell-a8a29c)](https://wayland.freedesktop.org)
+[![License](https://img.shields.io/badge/license-MIT-a8a29c)](LICENSE)
 
 Un shell ligero para [niri](https://github.com/YaLTeR/niri) en Wayland, escrito en Rust.
-
-La barra se dibuja con renderizado por software (`tiny-skia` + `cosmic-text`) directamente
-sobre `wl_shm` usando `wlr-layer-shell`, sin GTK, Qt ni Electron.
+Barra, launcher, notificaciones, calendario, menú de energía y modo lectura, dibujados por
+software (`tiny-skia` + `cosmic-text`) directamente sobre `wl_shm` con `wlr-layer-shell`,
+sin GTK, Qt ni Electron. Inspirado en [yami](https://github.com/Trendorin/yami): grafito
+oscuro y un solo color de acento.
 
 ![Barra de happy-shell](docs/bar.png)
 
-## Diseño
+## Características
 
-Inspirado en [yami](https://github.com/Trendorin/yami): grafito oscuro y **un solo color de
-acento** del que se deriva toda la paleta, fuente pixel (Terminess Nerd Font Mono, OFL),
-borde de 1 px, separadores finos y medidores de bloques con brillo superior de 1 px
-(`cpu ▮▮▮▯▯▯ 21%`, `ram ▮▮▮▮▯▯ 4.3G`, `temp ▮▮▮▯▯▯ 46°C`).
+- **Barra** — una superficie por monitor, borde de 1 px, separadores y medidores de bloques:
+  `launcher` · `cpu` · `memory` · `temperature` · `tray` (SNI) · `bluetooth` · `clock` ·
+  `network` · `mpris` + controles multimedia · `reading` · `microphone` · `volume` ·
+  `backlight` · `battery` · `power`. Los `workspaces` de niri existen como módulo opcional.
+- **Launcher** — cuadrícula de 5 columnas de iconos de aplicaciones con buscador, centrada
+  en la pantalla. Filtra al escribir, se navega con flechas o rueda del ratón y se lanza con
+  `Enter` o clic. Carga los iconos del tema (PNG o SVG con `rsvg-convert`).
+- **Calendario** — clic en el reloj: mes actual en español con hoy resaltado, flechas o
+  `←`/`→` para cambiar de mes.
+- **Menú de energía** — Apagar, Reiniciar, Suspender y Cerrar sesión, con teclado o ratón.
+  Los comandos se pueden sobreescribir en la config.
+- **Notificaciones** — servidor `org.freedesktop.Notifications` propio con toasts apilados
+  bajo la barra a la derecha. Si mako/dunst tiene el nombre, espera y toma el relevo cuando
+  se detiene; no hay conflicto mientras conviven.
+- **Modo lectura** — botón en la barra (`󰌵`) que cicla entre **apagado** → **luz cálida**
+  (gamma con azul reducido) → **blanco y negro** (desaturación nativa de niri vía
+  `layer-rule`, en GPU) → apagado.
+- **Bandeja del sistema** — StatusNotifierItem por D-Bus (zbus), con iconos del tema o
+  `IconPixmap`, clic para activar y clic derecho para el menú contextual.
+- **Control por IPC** — `happy-shell launcher|power|calendar|reading|close` para atajos del
+  compositor, y notificaciones, volumen, red, bluetooth y MPRIS sin scripts externos.
+- **Ligero** — sin GPU para la barra, sin daemons extra, ~25 MB en total con los helpers.
+- **Configurable** — un `config.kdl` con paleta derivada de **un solo acento**, tipografía,
+  tamaños, colores, módulos, formatos, iconos y acciones por widget.
 
-- `palette { accent "#9d4edd" }` reconstruye los tonos de grafito (panel, texto, tenue,
-  borde, ember para estados críticos…) a partir del acento; cualquier clave explícita
-  (`bg`, `fg`, `border`, `muted`, `urgent`, `ok`, `surface`, `surface-hi``) sobreescribe lo derivado.
-- La barra es una superficie completa con fondo redondeado, borde de 1 px (`border-width`) y
-  separadores entre módulos (`separator "line" | "dot" | "none"`). Los botones multimedia
-  (`media-prev/play/next`) van pegados al widget MPRIS sin separador.
-- Cualquier widget acepta `{gauge}` en su formato y `gauge N` (segmentos, 0 lo desactiva);
-  por defecto CPU, RAM y temperatura usan 6 segmentos de 8×10 px.
-- Los glifos de iconos (áreas Unicode de uso privado, Nerd Font) se detectan solos y se
-  dibujan con su propia fuente y tamaño (`icon-font`, `icon-size`) centrados respecto al
-  texto, para que iconos y letras queden a la par aunque la fuente del texto sea pixel.
+![Launcher de happy-shell](docs/launcher.png)
 
-## Estado
+## Requisitos
 
-**Fase 1** — barra layer-shell multi-monitor, renderer CPU, config KDL.
+### Para compilar
 
-**Fase 2** — todos los widgets de la waybar original (los workspaces de niri existen como
-módulo opcional `workspaces`, desactivado por defecto; si no se usa, no se abre ni el socket IPC).
-
-**Fase 3** — interacción y popups (dibujados por el propio shell, sin rofi/fuzzel):
-
-- **Launcher** (botón `󰍉` de la barra, `happy-shell launcher` o `Mod+Return`): cuadrícula de
-  iconos de 5 columnas con buscador arriba, **centrada exactamente en la pantalla**, como un
-  lanzador gráfico pero opaco y con el mismo estilo grafito de la barra. Carga las apps `.desktop` de XDG, Flatpak y Snap con su icono
-  (tema de iconos en PNG o SVG vía `rsvg-convert`, o ruta absoluta; si falta, muestra una
-  teja con la inicial). Escribe para filtrar, flechas para moverte por la cuadrícula
-  (`←→↑↓`, `RePág`/`AvPág`, `Inicio`/`Fin`), rueda del ratón para desplazar, `Enter` para
-  abrir, `Esc` para cerrar, clic para lanzar. Las apps con `Terminal=true` usan `terminal`
-  (por defecto `"kitty -e"`). Los iconos se precargan en segundo plano al arrancar.
-- **Calendario** (clic en el reloj o `happy-shell calendar`): mes actual con hoy resaltado en
-  acento, flechas o `←`/`→` para cambiar de mes, `Esc` o clic en un día para cerrar.
-- Todos los popups comparten el diseño de la barra: panel grafito opaco, borde de 1 px, mismo
-  radio y fuente pixel, selección en el color de acento.
-- **Menú de energía nativo** (botón de power o `happy-shell power`): Apagar, Reiniciar,
-  Suspender y Cerrar sesión; navegable con ratón o `↑`/`↓`/`Enter`/`Esc`. Los comandos se
-  pueden sobreescribir en `modules { power { shutdown "..." } }`.
-- **Notificaciones**: servidor `org.freedesktop.Notifications` propio (zbus) con toasts
-  apilados bajo la barra a la derecha (máx. 3 visibles, 2 líneas de cuerpo con ajuste,
-  tiempo de expiración del cliente, clic para descartar, señal `NotificationClosed`).
-  Si otro daemon (mako, dunst…) tiene el nombre, espera en segundo plano y toma el relevo
-  en cuanto se detiene; no hay conflicto mientras conviven.
-- **Control por IPC**: `happy-shell launcher|power|calendar|reading|close` habla por un socket
-  Unix (`$XDG_RUNTIME_DIR/happy-shell.sock`) con la instancia en marcha, ideal para atajos de
-  niri.
-- **Modo lectura** (módulo `reading`, icono bombilla `󰌵`, a la izquierda del micrófono, o
-  `happy-shell reading`): un clic **cicla entre tres estados**:
-  1. **Apagado** (icono tenue).
-  2. **Luz cálida** (icono en acento): tabla gamma con la luz azul reducida vía
-     `zwlr_gamma_control_v1` en todos los monitores, sin gammastep/redshift.
-  3. **Blanco y negro** (icono claro): overlay transparente a pantalla completa por monitor
-     (namespace `happy-shell-mono`) y niri desatura todo lo que queda detrás mediante una
-     `layer-rule` con `background-effect { xray false; blur false; noise 0; saturation 0 }`
-     (en GPU, sin coste de CPU para el shell; el buffer shm es disperso y no ocupa RAM real).
-  Al volver a apagado o cerrar el shell se restauran gamma y color originales.
-- Los popups se colocan en el **monitor enfocado** (vía IPC de niri) usando anclaje inferior
-  para que las zonas exclusivas de la barra no los desplacen.
-
-| Widget | Fuente | Notas |
-|---|---|---|
-| `clock` | chrono | formato `strftime` |
-| `cpu` | `/proc/stat` | uso en ventana de 2 s + gauge |
-| `memory` | `/proc/meminfo` | usado/total/porcentaje + gauge |
-| `temperature` | `/sys/class/thermal` | zona configurable, gauge y formato crítico |
-| `backlight` | `/sys/class/backlight` | iconos por porcentaje |
-| `battery` | `/sys/class/power_supply` | estados charging/full/plugged/crítico |
-| `network` | `nmcli` (cada 15 s + refresco al clic) | wifi / ethernet / desconectado |
-| `bluetooth` | `bluetoothctl` (cada 10 s + refresco al clic) | encendido / conectado / deshabilitado, toggle integrado |
-| `volume` / `pulseaudio` | `pactl subscribe` (event-driven) | volumen, mute, scroll ±5 %, clic = mute |
-| `microphone` / `pulseaudio#microphone` | `pactl subscribe` | estado de mute del source |
-| `mpris` | `playerctl` (cada 2 s + refresco al clic) | título/artista truncados, icono por reproductor, estado pausa |
-| `media-prev` / `media-play` / `media-next` | MPRIS | controles de reproducción |
-| `tray` | D-Bus SNI (`StatusNotifierWatcher` + `StatusNotifierItem`) | zbus; iconos por tema (PNG) o `IconPixmap`; clic = Activate, clic derecho = ContextMenu |
-| `power` | menú de energía nativo | clic abre el popup; comandos configurables |
-| `launcher` | `.desktop` (XDG/Flatpak/Snap) | botón `󰍉` que abre el launcher |
-| `reading` | `zwlr_gamma_control_v1` + overlay con `layer-rule` | modo lectura en 3 estados: apagado → luz cálida → blanco y negro; icono `󰌵` |
-| `workspaces` (opcional) | IPC de niri | por output, clic para enfocar; añádelo a `modules-left` si lo quieres |
-
-Medido en release con dos monitores (1440×900 + 1920×1080) y todos los widgets activos:
-
-| Métrica | Valor |
-|---|---|
-| RAM en reposo (RSS, proceso barra) | ~15–19 MB |
-| Pico de RAM (VmHWM) | ~17–21 MB |
-| Helper `pactl subscribe` (hijo) | ~5.7 MB |
-| **Total shell + helper** | **~25 MB** |
-| CPU en reposo (proceso + hijos de polling) | ~2.5–3 % de un núcleo |
-| Binario (stripped) | ~5.7 MB |
-| Objetivo de diseño | < 50 MB |
-
-## Roadmap
-
-- [x] **Fase 1** — esqueleto layer-shell multi-monitor, renderer CPU, config KDL, workspaces + reloj.
-- [x] **Fase 2** — widgets: CPU, RAM, temperatura, brillo, batería, red, bluetooth, volumen, micro, MPRIS, controles multimedia, bandeja SNI, power; diseño grafito + acento.
-- [x] **Fase 3** — popups propios (overlay layer-shell + teclado): launcher, calendario, menú de energía nativo, notificaciones (servidor D-Bus + toasts) e IPC para atajos.
-- [ ] **Fase 3b** — pendiente: lockscreen (ext-session-lock + PAM) y menús contextuales DBusMenu de la bandeja.
-- [ ] **Fase 4** — script instalador e integración con niri/systemd de usuario.
-
-## Compilar
-
-Requisitos en Debian/Ubuntu:
+- Linux x86_64/arm64 con Rust estable (edición 2024; probado con 1.100) — [rustup.rs](https://rustup.rs)
+- `pkg-config` y cabeceras de `libxkbcommon`:
 
 ```sh
 sudo apt install build-essential pkg-config libxkbcommon-dev
-# y un toolchain reciente de Rust (rustup)
 ```
 
+### Para ejecutar
+
+- [niri](https://github.com/YaLTeR/niri) (probado en 26.04) con `wlr-layer-shell` y
+  `wlr-gamma-control` (para el modo luz cálida).
+- Fuentes recomendadas (si faltan se usa la fuente del sistema):
+  - **Terminess Nerd Font Mono** (OFL) para el texto pixel.
+  - **JetBrainsMono Nerd Font** para los iconos.
+
+  Copia los `.ttf` en `~/.local/share/fonts/` y ejecuta `fc-cache -f`.
+
+### Herramientas opcionales
+
+Cada widget usa una herramienta del sistema; si falta, el widget simplemente no muestra
+datos o su acción no hace nada.
+
+| Herramienta | Uso | Paquete Debian/Ubuntu |
+|---|---|---|
+| `pactl` | volumen y micrófono | `pulseaudio-utils` |
+| `wpctl` | acciones de volumen/mute | `wireplumber` |
+| `playerctl` | MPRIS y botones multimedia | `playerctl` |
+| `nmcli` | estado de red | `network-manager` |
+| `bluetoothctl` | estado y encendido de bluetooth | `bluez` |
+| `rsvg-convert` | iconos SVG (bandeja y launcher) | `librsvg2-bin` |
+| `kitty`, `btop` | acciones por defecto (terminal, clic derecho en cpu/ram/temp) | `kitty`, `btop` |
+| `blueman-manager`, `nm-connection-editor`, `pavucontrol` | clic derecho/aplicaciones de red, bluetooth y audio | `blueman`, `network-manager-gnome`, `pavucontrol` |
+
+## Instalación
+
+### Con el script (recomendado)
+
 ```sh
-cargo build --release
-./target/release/happy-shell
+git clone https://github.com/FernandoObot/happy-shell.git
+cd happy-shell
+./install.sh
+```
+
+`install.sh`:
+
+1. Comprueba las dependencias de compilación (`cargo`, `pkg-config`, `libxkbcommon`).
+2. Compila en release con `cargo build --release --locked`.
+3. Copia el binario a `~/.local/bin/happy-shell`.
+4. Si no existe, crea `~/.config/happy-shell/config.kdl` con el ejemplo comentado
+   (nunca sobrescribe una configuración existente).
+5. Muestra las herramientas opcionales detectadas y el snippet para niri.
+
+Opciones:
+
+```sh
+./install.sh --help
+./install.sh --prefix /usr/local     # otro prefijo (el binario va a <prefix>/bin)
+./install.sh --no-build              # instalar el binario ya compilado
+./install.sh --no-config             # no crear la config de ejemplo
+```
+
+Asegúrate de que `~/.local/bin` esté en tu `PATH` (si usas `--prefix`, el `<prefix>/bin`
+correspondiente). Para actualizar: `git pull && ./install.sh`.
+
+### Manual
+
+```sh
+cargo build --release --locked
+install -Dm755 target/release/happy-shell ~/.local/bin/happy-shell
+mkdir -p ~/.config/happy-shell
+cp config/config.kdl ~/.config/happy-shell/config.kdl   # opcional
 ```
 
 Tests: `cargo test`.
 
-La fuente por defecto de la config de ejemplo es **Terminess Nerd Font Mono** (OFL, la misma
-que usa yami). Si no la tienes, cópiala a `~/.local/share/fonts/` y ejecuta `fc-cache -f`;
-si falta, cosmic-text usa la fuente por defecto del sistema.
-Para los iconos SVG de las apps (y de la bandeja) se usa `rsvg-convert` si está instalado
-(`sudo apt install librsvg2-bin`); sin él solo se cargan iconos PNG o `IconPixmap`.
-
-Herramientas opcionales que usan los widgets (si faltan, el widget simplemente no
-muestra datos o su acción no hace nada): `nmcli`, `bluetoothctl`, `pactl`, `wpctl`,
-`playerctl`. Las acciones por defecto también referencian `kitty`, `btop`,
-`blueman-manager`, `nm-connection-editor` y `pavucontrol`.
-
-## Configuración
-
-Por defecto se lee `$XDG_CONFIG_HOME/happy-shell/config.kdl` (o `~/.config/happy-shell/config.kdl`)
-si existe; si no, se usan los valores por defecto. También puedes pasar `--config <ruta>`.
-
-```sh
-happy-shell --print-config > ~/.config/happy-shell/config.kdl
-```
-
-La config tiene tres bloques:
-
-```kdl
-palette {
-    accent "#9d4edd"   // el resto del grafito se deriva de aquí
-}
-
-bar {
-    height 30
-    margin-top 5
-    margin-sides 10
-    font "Terminess Nerd Font Mono"
-    font-size 14
-    icon-font "JetBrainsMono Nerd Font" // solo para iconos Nerd (vacío = la del texto)
-    icon-size 15                        // tamaño de iconos (0 = igual que font-size)
-    radius 5
-    padding 10
-    gap 10
-    border-width 1      // borde de 1 px (0 lo desactiva)
-    separator "line"    // "line" | "dot" | "none"
-    modules-left "cpu" "memory" "temperature" "tray"
-    modules-center "bluetooth" "clock" "network"
-    modules-right "mpris" "media-prev" "media-play" "media-next" "microphone" "volume" "backlight" "battery" "power"
-    clock-format "%H:%M"
-}
-
-modules {
-    cpu {
-        format "cpu {gauge} {usage}%"
-        gauge 6
-    }
-    // ...
-}
-```
-
-Ejemplo completo y comentado en [`config/config.kdl`](config/config.kdl).
-
-Placeholders disponibles en los formatos: `{gauge}`, `{usage}`, `{used}`, `{total}`,
-`{percentage}`, `{temperatureC}`, `{icon}`, `{capacity}`, `{timeTo}`, `{volume}`,
-`{title}`, `{artist}`, `{player_icon}`, `{status_icon}`, `{essid}`, `{name}`,
-`{device_alias}`, `{num_connections}`, `{format_source}`, `{percent}`. Se admite
-precisión tipo `{used:0.1f}`.
-
-Acciones por widget: `click`, `click-right`, `scroll-up`, `scroll-down`.
-Una cadena vacía (`click ""`) desactiva la acción por defecto.
-
-Órdenes para la instancia en marcha (p. ej. desde atajos de niri):
-
-```sh
-happy-shell launcher   # abre/cierra el launcher
-happy-shell power      # abre/cierra el menú de energía
-happy-shell calendar   # abre/cierra el calendario
-happy-shell reading    # cicla el modo lectura: apagado -> luz cálida -> blanco y negro
-happy-shell close      # cierra cualquier popup
-```
-
-Opciones de línea de comandos: `--config <ruta>`, `--print-config`, `--version`, `--help`.
-
-## Uso con niri
+## Integración con niri
 
 Añade a `~/.config/niri/config.kdl`:
 
 ```kdl
+// Arranca la barra con niri
 spawn-at-startup "happy-shell"
-```
 
-(o la ruta absoluta al binario). Si aún tienes waybar, quita su `spawn-at-startup`.
-
-Atajos de ejemplo en `~/.config/niri/config.kdl`:
-
-```kdl
+// Atajos de ejemplo (el launcher también abre con el botón 󰍉 de la barra)
 Mod+Return hotkey-overlay-title="Lanzador: happy-shell" { spawn "happy-shell" "launcher"; }
 Mod+Shift+E hotkey-overlay-title="Energía: happy-shell" { spawn "happy-shell" "power"; }
-```
 
-(Instala el binario en tu PATH, p. ej. un enlace en `~/.local/bin/happy-shell`.)
-
-Para que las notificaciones las dibuje happy-shell, detén `mako` (o quítalo del arranque):
-happy-shell toma `org.freedesktop.Notifications` automáticamente en cuanto queda libre.
-
-Para el modo **blanco y negro** de `reading`, añade esta regla a `~/.config/niri/config.kdl`
-(sin ella el tercer estado no desatura nada):
-
-```kdl
+// Modo blanco y negro del botón de modo lectura (background-effect saturation 0)
 layer-rule {
     match namespace="^happy-shell-mono$"
     background-effect {
@@ -244,42 +145,176 @@ layer-rule {
 }
 ```
 
-La bandeja funciona de dos modos:
+Notas:
 
-- Si otro proceso (p. ej. waybar) es dueño de `org.kde.StatusNotifierWatcher`, happy-shell
-  lee la lista de items registrada y los dibuja igualmente.
-- Si nadie es dueño del nombre, happy-shell se registra como watcher e implementa
-  `org.kde.StatusNotifierWatcher`, de modo que las aplicaciones se registran directamente.
+- Si aún tienes waybar, quita su `spawn-at-startup` (o el que lo arranque).
+- Para que las notificaciones las dibuje happy-shell, detén `mako` (o quítalo del arranque).
+  happy-shell toma `org.freedesktop.Notifications` automáticamente en cuanto queda libre.
+- La `layer-rule` de `happy-shell-mono` es necesaria para el tercer estado del modo
+  lectura (blanco y negro); sin ella ese estado no desatura nada.
+
+## Configuración
+
+Se lee `$XDG_CONFIG_HOME/happy-shell/config.kdl` (o `~/.config/happy-shell/config.kdl`) si
+existe; si no, se usan los valores por defecto. También puedes pasar `--config <ruta>`.
+
+```sh
+happy-shell --print-config > ~/.config/happy-shell/config.kdl
+```
+
+La config tiene tres bloques: `palette { ... }`, `bar { ... }` y `modules { <widget> { ... } }`.
+Ejemplo completo y comentado en [`config/config.kdl`](config/config.kdl).
+
+```kdl
+palette {
+    accent "#9d4edd"        // el resto del grafito (panel, texto, borde, ember...) se deriva
+}
+
+bar {
+    height 30
+    margin-top 8
+    margin-sides 10
+    font "Terminess Nerd Font Mono"
+    font-size 14
+    icon-font "JetBrainsMono Nerd Font"
+    icon-size 15
+    radius 5
+    padding 10
+    gap 10
+    border-width 1         // borde de 1 px (0 lo desactiva)
+    separator "line"       // "line" | "dot" | "none"
+    modules-left "launcher" "cpu" "memory" "temperature" "tray"
+    modules-center "bluetooth" "clock" "network"
+    modules-right "mpris" "media-prev" "media-play" "media-next" "reading" "microphone" "volume" "backlight" "battery" "power"
+    clock-format "%H:%M"
+}
+
+modules {
+    cpu {
+        format "cpu {gauge} {usage}%"
+        gauge 6
+    }
+    volume {
+        format "{icon} {volume}%"
+        format-muted "󰖁"
+        click "wpctl set-mute @DEFAULT_SINK@ toggle"
+        scroll-up "wpctl set-volume @DEFAULT_SINK@ 5%+"
+        scroll-down "wpctl set-volume @DEFAULT_SINK@ 5%-"
+    }
+    // ...
+}
+```
+
+### Módulos disponibles
+
+| Módulo | Descripción |
+|---|---|
+| `launcher` | botón `󰍉` que abre el launcher (`terminal` para apps de terminal) |
+| `cpu`, `memory`, `temperature` | métricas de `/proc` y `/sys` con gauge de bloques (`gauge N`, 0 lo oculta); clic derecho: `btop` |
+| `tray` | bandeja StatusNotifierItem (`icon-size`, `spacing`) |
+| `bluetooth` | estado y toggle integrado; clic derecho: blueman |
+| `clock` | reloj `strftime`; clic abre el calendario |
+| `network` | wifi / ethernet / desconectado vía `nmcli`; clic: `nm-connection-editor` |
+| `mpris`, `media-prev`, `media-play`, `media-next` | reproductor activo y controles (iconos por reproductor, `max-length`) |
+| `reading` | botón de modo lectura en 3 estados (apagado → luz cálida → blanco y negro) |
+| `microphone` | mute del micrófono; clic para alternar |
+| `volume` | volumen del sink, mute y scroll ±5 %; clic: mute, clic derecho: pavucontrol |
+| `backlight`, `battery` | brillo y batería desde `/sys` |
+| `power` | menú de energía nativo (`shutdown`, `reboot`, `suspend`, `logout` configurables) |
+| `workspaces` (opcional) | workspaces de niri por output; si no está en ninguna sección no se abre su IPC |
+
+Placeholders en formatos: `{gauge}`, `{usage}`, `{used}`, `{total}`, `{percentage}`,
+`{temperatureC}`, `{icon}`, `{capacity}`, `{timeTo}`, `{volume}`, `{title}`, `{artist}`,
+`{player_icon}`, `{status_icon}`, `{essid}`, `{name}`, `{device_alias}`,
+`{num_connections}`, `{format_source}`, `{percent}`; se admite precisión tipo `{used:0.1f}`.
+
+Acciones por widget: `click`, `click-right`, `scroll-up`, `scroll-down`.
+Una cadena vacía (`click ""`) desactiva la acción por defecto.
+
+## Comandos y atajos
+
+| Comando | Efecto |
+|---|---|
+| `happy-shell launcher` | abre/cierra el launcher |
+| `happy-shell power` | abre/cierra el menú de energía |
+| `happy-shell calendar` | abre/cierra el calendario |
+| `happy-shell reading` | cicla el modo lectura (apagado → luz cálida → blanco y negro) |
+| `happy-shell close` | cierra cualquier popup |
+| `happy-shell --print-config` | imprime la config de ejemplo |
+| `happy-shell --config <ruta>` | usa otra config |
+| `happy-shell --version` / `--help` | versión / ayuda |
+
+Los comandos hablan con la instancia en marcha por `$XDG_RUNTIME_DIR/happy-shell.sock`.
+
+Teclado en los popups:
+
+- **Launcher**: escribe para filtrar, `←→↑↓` para moverte por la cuadrícula, `RePág/AvPág`,
+  `Inicio/Fin`, `Enter` para abrir, `Esc` para cerrar. Rueda del ratón para desplazar.
+- **Calendario**: `←`/`→` cambian de mes, `Esc` o clic en un día cierran.
+- **Energía**: `↑`/`↓` eligen, `Enter` ejecuta, `Esc` cierra.
+
+## Recursos
+
+Medido en release con dos monitores (1440×900 + 1920×1080) y todos los widgets activos:
+
+| Métrica | Valor |
+|---|---|
+| RAM en reposo (RSS, proceso barra) | ~15–19 MB |
+| Pico de RAM (VmHWM) | ~17–21 MB |
+| Helper `pactl subscribe` (hijo) | ~5.7 MB |
+| **Total shell + helper** | **~25 MB** |
+| CPU en reposo (proceso + hijos de polling) | ~2.5–3 % de un núcleo |
+| Binario (stripped) | ~5.9 MB |
+| Objetivo de diseño | < 50 MB |
 
 ## Estructura
 
 ```
 src/
 ├── main.rs            # bucle de eventos (calloop + Wayland + canales + tick de 1 s)
-├── app.rs             # estado Wayland: superficies por output, puntero, buffers shm, acciones
-├── bar.rs             # layout, widgets, gauges, separadores y regiones clicables
-├── popup.rs           # dibujo de launcher (cuadrícula), calendario, energía y toasts
+├── app.rs             # estado Wayland: superficies, teclado/ratón, overlays, acciones, gamma
+├── bar.rs             # layout de la barra, widgets, gauges, separadores y zonas clicables
+├── popup.rs           # launcher (cuadrícula), calendario, menú de energía y toasts
 ├── launcher.rs        # parseo de .desktop, filtrado y lanzamiento de apps
 ├── icons.rs           # iconos del tema: PNG, SVG (rsvg-convert), rutas absolutas
 ├── ipc.rs             # socket de control (happy-shell launcher|power|calendar|reading|close)
 ├── render.rs          # renderer CPU (tiny-skia) + texto cacheado (cosmic-text) → ARGB
-├── niri.rs            # cliente IPC de niri (solo si se usa el módulo workspaces)
-├── config.rs          # parseo de la config KDL y paleta derivada del acento
-├── state.rs           # estado de todos los widgets y mensajes Update
+├── niri.rs            # cliente IPC de niri (workspaces y output enfocado)
+├── config.rs          # parseo KDL y paleta grafito derivada del acento
+├── state.rs           # estado de los widgets y mensajes Update
 └── services/
-    ├── sys.rs         # /proc y /sys: CPU, RAM, temperatura, brillo, batería
-    ├── audio.rs       # pactl subscribe → volumen y mute de sink/source
-    ├── network.rs     # nmcli (polling con refresco bajo demanda)
-    ├── bluetooth.rs   # bluetoothctl (polling con refresco bajo demanda)
-    ├── mpris.rs       # playerctl (polling con refresco bajo demanda)
-    ├── tray.rs        # bandeja SNI con zbus: watcher, items, iconos e interacción
+    ├── sys.rs           # /proc y /sys: CPU, RAM, temperatura, brillo, batería
+    ├── audio.rs         # pactl subscribe → volumen y mute de sink/source
+    ├── network.rs       # nmcli (polling con refresco bajo demanda)
+    ├── bluetooth.rs     # bluetoothctl (polling con refresco bajo demanda)
+    ├── mpris.rs         # playerctl (polling con refresco bajo demanda)
+    ├── tray.rs          # bandeja SNI con zbus: watcher, items, iconos e interacción
     ├── notifications.rs # servidor org.freedesktop.Notifications + expiración
-    └── appicons.rs    # precarga en segundo plano de los iconos del launcher
+    └── appicons.rs      # precarga en segundo plano de los iconos del launcher
 ```
 
 Dependencias principales: `smithay-client-toolkit`, `calloop`, `tiny-skia`, `cosmic-text`,
 `kdl`, `niri-ipc`, `zbus`, `chrono`, `anyhow`.
 
+## Roadmap
+
+- [x] **Fase 1** — barra layer-shell multi-monitor, renderer CPU, config KDL.
+- [x] **Fase 2** — widgets (CPU, RAM, temperatura, brillo, batería, red, bluetooth, volumen,
+  micro, MPRIS, controles, bandeja SNI, power) y diseño grafito + acento.
+- [x] **Fase 3** — popups propios con teclado y ratón: launcher en cuadrícula de iconos,
+  calendario, menú de energía, notificaciones D-Bus, modo lectura en 3 estados e IPC.
+- [x] **Fase 4** — script `install.sh` y documentación.
+- [ ] **Ideas futuras** — menús contextuales DBusMenu en la bandeja, tooltips hover,
+  lockscreen (ext-session-lock + PAM), más popups (volumen, red, bluetooth).
+
+## Créditos
+
+- Diseño inspirado en [yami](https://github.com/Trendorin/yami) de Trendorin (paleta grafito
+  derivada de un acento, gauges de bloques, fuente pixel).
+- [Terminess Nerd Font](https://github.com/termstandard/terse) y
+  [JetBrainsMono Nerd Font](https://www.nerdfonts.com/) (OFL); no se incluyen en el repo.
+- [rsvg-convert](https://gitlab.gnome.org/GNOME/librsvg) para rasterizar iconos SVG.
+
 ## Licencia
 
-MIT — ver [LICENSE](LICENSE). La fuente Terminess Nerd Font Mono es OFL (no se incluye en el repo).
+MIT — ver [LICENSE](LICENSE).
