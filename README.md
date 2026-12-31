@@ -30,10 +30,12 @@ oscuro y un solo color de acento.
   bajo la barra a la derecha. Si mako/dunst tiene el nombre, espera y toma el relevo cuando
   se detiene; no hay conflicto mientras conviven.
 - **Inicio / bloqueo de sesión** — pantalla tipo GNOME en nuestro estilo: fondo atenuado que
-  **sigue tu wallpaper actual** (skwd-wall, por monitor; PNG/JPEG, con vídeos o fondos animados
-  cae al fondo grafito+acento de la shell; se actualiza solo mientras está bloqueado y no
-  consume nada en reposo), barra superior con reloj y botón de energía (menú Suspender / Reiniciar / Apagar), avatar,
-  nombre completo y campo de contraseña con flecha. Usa `ext-session-lock-v1` y verifica la
+  **sigue tu wallpaper actual** (skwd-wall, por monitor; PNG/JPEG, y si es un vídeo o fondo
+  animado usa un **color sólido grafito**, sin texturas; se actualiza solo mientras está
+  bloqueado y no consume nada en reposo), barra superior con reloj y botón de energía (menú
+  Suspender / Reiniciar / Apagar), **tu foto de perfil** recortada en círculo con anillo morado
+  (se detecta sola desde AccountsService de GNOME, o `~/.face` / `~/.face.icon`; si no hay,
+  silueta), nombre completo y campo de contraseña con flecha. Usa `ext-session-lock-v1` y verifica la
   contraseña con **PAM** (`libpam.so.0` cargada en tiempo de ejecución, sin cabeceras): se abre
   con `happy-shell lock` / `Super+L` y sustituye a gtklock. Muestra errores ("Contraseña
   incorrecta") y "Comprobando…" mientras autentica.
@@ -219,7 +221,8 @@ modules {
 
 lock {
     background "auto"     // "auto" = sigue tu wallpaper (skwd-wall, por monitor);
-                          // "colors" = siempre fondo grafito+acento; o ruta fija a PNG/JPEG
+                          // "colors" = siempre color sólido grafito; o ruta fija PNG/JPEG
+    // avatar "/ruta/a/mi-avatar.png"  // vacío = automático (AccountsService, ~/.face)
     pam-service "login"   // servicio PAM para verificar la contraseña
 }
 ```
@@ -299,7 +302,7 @@ Medido en release con dos monitores (1440×900 + 1920×1080) y todos los widgets
 src/
 ├── main.rs            # bucle de eventos (calloop + Wayland + canales + tick de 1 s)
 ├── app.rs             # estado Wayland: superficies, teclado/ratón, overlays, acciones, gamma, lock
-├── lock.rs            # UI de inicio/bloqueo tipo GNOME (wallpaper PNG/JPEG, avatar, campo, energía)
+├── lock.rs            # UI de inicio/bloqueo tipo GNOME (wallpaper PNG/JPEG, avatar circular, campo, energía)
 ├── wallpaper.rs       # fondo actual de skwd-wall por monitor (outputs.json, vídeos -> colores)
 ├── pam.rs             # autenticación PAM vía dlopen(libpam.so.0) sin cabeceras
 ├── bar.rs             # layout de la barra, widgets, gauges, separadores y zonas clicables

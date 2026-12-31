@@ -124,6 +124,9 @@ struct LockSurface {
     bg_loaded: bool,
     /// Wallpaper path currently used as background (to detect changes).
     current_bg: Option<String>,
+    /// Circular avatar pixmap sized for this output's height.
+    avatar: Option<Pixmap>,
+    avatar_h: u32,
     hits: Vec<Hit>,
 }
 
@@ -768,6 +771,8 @@ impl App {
                         bg: None,
                         bg_loaded: false,
                         current_bg: None,
+                        avatar: None,
+                        avatar_h: 0,
                         hits: Vec::new(),
                     });
                 }
@@ -897,12 +902,24 @@ impl App {
                 s.current_bg = resolved.clone();
                 s.bg = resolved.and_then(|path| lock::load_wallpaper(&path, w, h));
             }
+            if s.avatar_h != h {
+                s.avatar_h = h;
+                s.avatar = lock::load_avatar(&self.config.lock, &ui.username, lock::avatar_size(h));
+            }
             self.renderer.resize(w, h);
             let has_bg = s.bg.is_some();
             if let Some(bg) = &s.bg {
                 self.renderer.draw_pixmap(bg, 0, 0);
             }
-            let hits = lock::draw_lock_screen(&mut self.renderer, &self.config, ui, w, h, has_bg);
+            let hits = lock::draw_lock_screen(
+                &mut self.renderer,
+                &self.config,
+                ui,
+                s.avatar.as_ref(),
+                w,
+                h,
+                has_bg,
+            );
             s.hits = hits;
 
             if s.pool.is_none() || s.pool_width != w {

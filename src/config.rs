@@ -278,8 +278,11 @@ impl WidgetCfg {
 /// Options for the login / lock screen.
 #[derive(Debug, Clone)]
 pub struct LockConfig {
-    /// PNG wallpaper for the lock screen; None = graphite backdrop.
+    /// Lock-screen background: None/"auto" follows the desktop wallpaper,
+    /// "colors"/"none" forces the solid shell colour, otherwise a fixed image.
     pub background: Option<String>,
+    /// Avatar image path; empty/None auto-detects (AccountsService, ~/.face).
+    pub avatar: Option<String>,
     /// PAM service used to verify the password.
     pub pam_service: String,
 }
@@ -288,6 +291,7 @@ impl Default for LockConfig {
     fn default() -> Self {
         Self {
             background: None,
+            avatar: None,
             pam_service: "login".to_string(),
         }
     }
@@ -372,6 +376,9 @@ impl Config {
 fn apply_lock(lock: &mut LockConfig, node: &KdlNode) -> Result<()> {
     if let Some(v) = string_entry(node, "background")? {
         lock.background = (!v.trim().is_empty()).then_some(v);
+    }
+    if let Some(v) = string_entry(node, "avatar")? {
+        lock.avatar = (!v.trim().is_empty()).then_some(v);
     }
     if let Some(v) = string_entry(node, "pam-service")? {
         if !v.trim().is_empty() {
@@ -745,15 +752,20 @@ mod tests {
 
     #[test]
     fn parses_lock_options() {
-        let cfg = Config::parse(r##"lock { background "/tmp/wall.png"; pam-service "gtklock" }"##)
-            .unwrap();
+        let cfg = Config::parse(
+            r##"lock { background "/tmp/wall.png"; avatar "/tmp/me.png"; pam-service "gtklock" }"##,
+        )
+        .unwrap();
         assert_eq!(cfg.lock.background.as_deref(), Some("/tmp/wall.png"));
+        assert_eq!(cfg.lock.avatar.as_deref(), Some("/tmp/me.png"));
         assert_eq!(cfg.lock.pam_service, "gtklock");
         let defaults = Config::default();
         assert!(defaults.lock.background.is_none());
+        assert!(defaults.lock.avatar.is_none());
         assert_eq!(defaults.lock.pam_service, "login");
-        let empty = Config::parse("lock { background \"\" }").unwrap();
+        let empty = Config::parse("lock { background \"\"; avatar \"\" }").unwrap();
         assert!(empty.lock.background.is_none());
+        assert!(empty.lock.avatar.is_none());
     }
 
     #[test]

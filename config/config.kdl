@@ -178,6 +178,8 @@ lock {
     // (vídeos o fondos animados -> colores de la shell); "colors" = siempre
     // colores de la shell; o una ruta fija a una imagen PNG/JPEG.
     background "auto"
+    // Avatar: vacío = automático (AccountsService de GNOME, ~/.face o ~/.face.icon).
+    // avatar "/ruta/a/mi-avatar.png"
     // Servicio PAM usado para verificar la contraseña (en Debian: "login").
     pam-service "login"
 }

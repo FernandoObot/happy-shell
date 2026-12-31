@@ -1,12 +1,14 @@
 //! GNOME-style login / lock screen UI: wallpaper backdrop, top bar with clock
 //! and power menu, user avatar + full name, password field with submit arrow.
 
+use std::path::{Path, PathBuf};
+
 use chrono::{Datelike, Local, Timelike};
 use cosmic_text::Weight;
 use tiny_skia::{Paint, Pixmap, PixmapPaint, Transform};
 
 use crate::bar::{Action, Hit, HitActions};
-use crate::config::{Config, Palette, Rgba};
+use crate::config::{Config, LockConfig, Palette, Rgba};
 use crate::render::Renderer;
 
 const WEEKDAYS_ES: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
@@ -236,6 +238,90 @@ pub fn load_wallpaper(path: &str, width: u32, height: u32) -> Option<Pixmap> {
     Some(out)
 }
 
+/// Avatar diameter (px) for an output of the given height.
+pub fn avatar_size(height: u32) -> u32 {
+    let s = (height as f32 / 1080.0).clamp(0.8, 1.6);
+    (108.0 * s).round().max(1.0) as u32
+}
+
+fn avatar_path_in(
+    cfg: &LockConfig,
+    username: &str,
+    home: Option<&Path>,
+    accounts_dir: &Path,
+) -> Option<String> {
+    if let Some(p) = &cfg.avatar {
+        let p = p.trim();
+        if !p.is_empty() && Path::new(p).is_file() {
+            return Some(p.to_string());
+        }
+    }
+    // GNOME / AccountsService avatar (the one GDM shows).
+    let accounts = accounts_dir.join(username);
+    if accounts.is_file() {
+        return Some(accounts.to_string_lossy().into_owned());
+    }
+    // Standard face files.
+    if let Some(home) = home {
+        for name in [".face", ".face.icon"] {
+            let cand = home.join(name);
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the avatar image path: config -> AccountsService -> ~/.face(.icon).
+pub fn avatar_path(cfg: &LockConfig, username: &str) -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    avatar_path_in(
+        cfg,
+        username,
+        home.as_deref(),
+        Path::new("/var/lib/AccountsService/icons"),
+    )
+}
+
+/// Fade the borders of a square pixmap to a transparent circle (premultiplied).
+fn circular_mask(px: &mut Pixmap) {
+    let w = px.width() as usize;
+    let h = px.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let r = w.min(h) as f32 / 2.0 - 0.5;
+    let data = px.data_mut();
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            let cov = (r - d + 0.5).clamp(0.0, 1.0);
+            let i = (y * w + x) * 4;
+            if cov <= 0.0 {
+                data[i..i + 4].fill(0);
+            } else if cov < 1.0 {
+                for c in 0..4 {
+                    data[i + c] = (data[i + c] as f32 * cov).round() as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Load the user avatar as a circular, `size`×`size` pixmap (PNG/JPEG).
+pub fn load_avatar(cfg: &LockConfig, username: &str, size: u32) -> Option<Pixmap> {
+    let path = avatar_path(cfg, username)?;
+    let bytes = std::fs::read(path).ok()?;
+    let src = decode_image(&bytes, size, size)?;
+    let mut out = crate::icons::scale_pixmap(&src, size);
+    circular_mask(&mut out);
+    Some(out)
+}
+
 // ---------------------------------------------------------------------------
 // Drawing helpers (same text/icon conventions as the bar and popups)
 // ---------------------------------------------------------------------------
@@ -308,11 +394,14 @@ fn truncate_to_width(
 }
 
 /// Render the lock / login screen. Returns the clickable regions.
-/// `has_wallpaper` tells whether the pixmap already has the backdrop drawn.
+/// `has_wallpaper` tells whether the pixmap already has the backdrop drawn;
+/// `avatar` is an optional circular avatar already sized to `avatar_size(h)`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_lock_screen(
     renderer: &mut Renderer,
     cfg: &Config,
     ui: &LockUi,
+    avatar: Option<&Pixmap>,
     w: u32,
     h: u32,
     has_wallpaper: bool,
@@ -324,26 +413,8 @@ pub fn draw_lock_screen(
     let mut hits = Vec::new();
 
     if !has_wallpaper {
-        // Graphite fallback backdrop with a soft accent glow.
+        // Plain solid graphite colour (no pattern or circles).
         renderer.fill_rect(0.0, 0.0, wf, hf, Rgba::rgb(pal.bg.r, pal.bg.g, pal.bg.b));
-        let glow_d = hf * 1.1;
-        renderer.fill_round_rect(
-            wf * 0.5 - glow_d / 2.0,
-            hf * 0.38 - glow_d / 2.0,
-            glow_d,
-            glow_d,
-            glow_d / 2.0,
-            pal.accent.with_alpha(14),
-        );
-        let glow2 = hf * 0.55;
-        renderer.fill_round_rect(
-            wf * 0.15 - glow2 / 2.0,
-            hf * 0.9 - glow2 / 2.0,
-            glow2,
-            glow2,
-            glow2 / 2.0,
-            pal.surface.with_alpha(90),
-        );
     }
 
     // ----- Top bar -----
@@ -398,16 +469,39 @@ pub fn draw_lock_screen(
 
     // ----- Center block: avatar, name, password field -----
     let cx = wf / 2.0;
-    let avatar_d = 108.0 * s;
+    let avatar_d = avatar_size(h) as f32;
     let avatar_cy = hf * 0.365;
-    renderer.fill_round_rect(
-        cx - avatar_d / 2.0,
-        avatar_cy - avatar_d / 2.0,
-        avatar_d,
-        avatar_d,
-        avatar_d / 2.0,
-        Rgba::rgb(0, 0, 0).with_alpha(120),
-    );
+    if let Some(av) = avatar {
+        let av_w = av.width() as f32;
+        renderer.draw_pixmap(
+            av,
+            (cx - av_w / 2.0).round() as i32,
+            (avatar_cy - av_w / 2.0).round() as i32,
+        );
+    } else {
+        renderer.fill_round_rect(
+            cx - avatar_d / 2.0,
+            avatar_cy - avatar_d / 2.0,
+            avatar_d,
+            avatar_d,
+            avatar_d / 2.0,
+            Rgba::rgb(0, 0, 0).with_alpha(120),
+        );
+        // Person silhouette glyph, centered in the avatar circle.
+        let avatar_glyph = "󰀄";
+        let glyph_size = 44.0 * s;
+        let gw = measure(renderer, cfg, avatar_glyph, glyph_size, Weight::NORMAL);
+        text(
+            renderer,
+            cfg,
+            cx - gw / 2.0,
+            avatar_cy,
+            avatar_glyph,
+            glyph_size,
+            Weight::NORMAL,
+            pal.fg,
+        );
+    }
     renderer.stroke_round_rect(
         cx - avatar_d / 2.0,
         avatar_cy - avatar_d / 2.0,
@@ -416,20 +510,6 @@ pub fn draw_lock_screen(
         avatar_d / 2.0,
         2.0,
         pal.accent.with_alpha(200),
-    );
-    // Person silhouette glyph, centered in the avatar circle.
-    let avatar_glyph = "󰀄";
-    let glyph_size = 44.0 * s;
-    let gw = measure(renderer, cfg, avatar_glyph, glyph_size, Weight::NORMAL);
-    text(
-        renderer,
-        cfg,
-        cx - gw / 2.0,
-        avatar_cy,
-        avatar_glyph,
-        glyph_size,
-        Weight::NORMAL,
-        pal.fg,
     );
 
     // Full name.
@@ -732,7 +812,7 @@ mod tests {
         let mut r = Renderer::new(&cfg.bar.font, &cfg.bar.icon_font);
         r.resize(1920, 1080);
         let mut ui = test_ui();
-        let hits = draw_lock_screen(&mut r, &cfg, &ui, 1920, 1080, false);
+        let hits = draw_lock_screen(&mut r, &cfg, &ui, None, 1920, 1080, false);
         assert!(
             hits.iter()
                 .any(|h| matches!(h.actions.click, Some(Action::LockSubmit)))
@@ -748,7 +828,7 @@ mod tests {
 
         // Power menu entries appear with their commands.
         ui.power_menu = Some(1);
-        let hits = draw_lock_screen(&mut r, &cfg, &ui, 1920, 1080, false);
+        let hits = draw_lock_screen(&mut r, &cfg, &ui, None, 1920, 1080, false);
         let cmds: Vec<String> = hits
             .iter()
             .filter_map(|h| match &h.actions.click {
@@ -769,7 +849,7 @@ mod tests {
         r.resize(1440, 900);
         ui.password = "secret".into();
         ui.status = LockStatus::Error("Contraseña incorrecta".into());
-        let hits = draw_lock_screen(&mut r, &cfg, &ui, 1440, 900, false);
+        let hits = draw_lock_screen(&mut r, &cfg, &ui, None, 1440, 900, false);
         assert_eq!(
             hits.iter()
                 .filter(|h| matches!(h.actions.click, Some(Action::LockSubmit)))
@@ -797,6 +877,44 @@ mod tests {
     }
 
     #[test]
+    fn avatar_path_precedence_and_mask() {
+        let base = std::env::temp_dir().join(format!("happy-shell-avatar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let accounts = base.join("accounts");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&accounts).unwrap();
+        let mut cfg = LockConfig::default();
+        assert_eq!(avatar_path_in(&cfg, "u", Some(&home), &accounts), None);
+        let face = home.join(".face");
+        std::fs::write(&face, b"x").unwrap();
+        assert_eq!(
+            avatar_path_in(&cfg, "u", Some(&home), &accounts).as_deref(),
+            Some(face.to_string_lossy().as_ref())
+        );
+        let acc = accounts.join("u");
+        std::fs::write(&acc, b"x").unwrap();
+        assert_eq!(
+            avatar_path_in(&cfg, "u", Some(&home), &accounts).as_deref(),
+            Some(acc.to_string_lossy().as_ref())
+        );
+        let custom = home.join("me.png");
+        std::fs::write(&custom, b"x").unwrap();
+        cfg.avatar = Some(custom.to_string_lossy().into_owned());
+        assert_eq!(
+            avatar_path_in(&cfg, "u", Some(&home), &accounts).as_deref(),
+            Some(custom.to_string_lossy().as_ref())
+        );
+        let mut px = Pixmap::new(32, 32).unwrap();
+        px.fill(tiny_skia::Color::WHITE);
+        circular_mask(&mut px);
+        assert_eq!(px.pixel(0, 0).unwrap().alpha(), 0);
+        assert_eq!(px.pixel(31, 31).unwrap().alpha(), 0);
+        assert_eq!(px.pixel(16, 16).unwrap().alpha(), 255);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     #[ignore]
     fn preview_lock_screen_png() {
         let cfg = Config::load(None).unwrap_or_default();
@@ -809,9 +927,11 @@ mod tests {
         if let Some(bg) = &bg {
             r.draw_pixmap(bg, 0, 0);
         }
-        let mut ui = LockUi::new("fernando".into(), user_identity().1);
+        let user = user_identity().0;
+        let avatar = load_avatar(&cfg.lock, &user, avatar_size(h));
+        let mut ui = LockUi::new(user, user_identity().1);
         ui.password = "secreto".into();
-        let hits = draw_lock_screen(&mut r, &cfg, &ui, w, h, has_bg);
+        let hits = draw_lock_screen(&mut r, &cfg, &ui, avatar.as_ref(), w, h, has_bg);
         assert!(!hits.is_empty());
         r.save_png("/tmp/opencode/lock-preview.png").unwrap();
         let mut ui2 = LockUi::new("fernando".into(), user_identity().1);
@@ -821,7 +941,11 @@ mod tests {
         if let Some(bg) = &bg {
             r.draw_pixmap(bg, 0, 0);
         }
-        draw_lock_screen(&mut r, &cfg, &ui2, w, h, has_bg);
+        draw_lock_screen(&mut r, &cfg, &ui2, avatar.as_ref(), w, h, has_bg);
+        // Solid-colour fallback variant (no wallpaper) for preview.
+        r.resize(w, h);
+        draw_lock_screen(&mut r, &cfg, &ui2, avatar.as_ref(), w, h, false);
+        r.save_png("/tmp/opencode/lock-preview-solid.png").unwrap();
         r.save_png("/tmp/opencode/lock-preview-error.png").unwrap();
     }
 
