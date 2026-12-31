@@ -174,8 +174,10 @@ modules {
 
 // Pantalla de inicio / bloqueo (Super+L o "happy-shell lock")
 lock {
-    // Fondo PNG (se escala y oscurece); vacío o ausente = fondo grafito.
-    background ""
+    // "auto" = sigue el fondo de pantalla actual de skwd-wall por monitor
+    // (vídeos o fondos animados -> colores de la shell); "colors" = siempre
+    // colores de la shell; o una ruta fija a una imagen PNG/JPEG.
+    background "auto"
     // Servicio PAM usado para verificar la contraseña (en Debian: "login").
     pam-service "login"
 }

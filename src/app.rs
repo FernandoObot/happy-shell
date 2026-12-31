@@ -59,6 +59,7 @@ use crate::popup::{self, CalendarState, LauncherState, PowerState};
 use crate::render::Renderer;
 use crate::services::{self, sys};
 use crate::state::{MenuTree, ReadingMode, Update, Widgets};
+use crate::wallpaper;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -111,6 +112,7 @@ struct TrayMenuState {
 /// One lock surface per output (ext-session-lock).
 struct LockSurface {
     output: wl_output::WlOutput,
+    output_name: Option<String>,
     surface: SessionLockSurface,
     width: u32,
     height: u32,
@@ -120,6 +122,8 @@ struct LockSurface {
     /// Pre-rendered dimmed wallpaper for this output.
     bg: Option<Pixmap>,
     bg_loaded: bool,
+    /// Wallpaper path currently used as background (to detect changes).
+    current_bg: Option<String>,
     hits: Vec<Hit>,
 }
 
@@ -326,10 +330,28 @@ impl App {
     /// Called once per second: clock + cheap /proc and /sys metrics.
     pub fn on_tick(&mut self) {
         if self.lock.is_some() {
+            let mut changed = false;
             if let Some(state) = self.lock.as_mut() {
                 if state.ui.refresh_clock() {
-                    self.dirty = true;
+                    changed = true;
                 }
+                // Follow wallpaper changes while locked (free otherwise).
+                for s in state.surfaces.iter_mut() {
+                    if !s.bg_loaded {
+                        continue;
+                    }
+                    let resolved =
+                        wallpaper::lock_background(&self.config.lock, s.output_name.as_deref());
+                    if resolved != s.current_bg {
+                        s.current_bg = resolved;
+                        s.bg_loaded = false;
+                        s.bg = None;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.dirty = true;
             }
             return;
         }
@@ -731,10 +753,12 @@ impl App {
                 let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
                 let mut surfaces = Vec::new();
                 for output in outputs {
+                    let output_name = self.output_name(&output);
                     let wl_surface = self.compositor_state.create_surface(&self.qh);
                     let surface = session_lock.create_lock_surface(wl_surface, &output, &self.qh);
                     surfaces.push(LockSurface {
                         output,
+                        output_name,
                         surface,
                         width: 0,
                         height: 0,
@@ -743,6 +767,7 @@ impl App {
                         pool_width: 0,
                         bg: None,
                         bg_loaded: false,
+                        current_bg: None,
                         hits: Vec::new(),
                     });
                 }
@@ -858,7 +883,6 @@ impl App {
         let Some(state) = self.lock.as_mut() else {
             return true;
         };
-        let bg_path = self.config.lock.background.clone();
         let LockState { surfaces, ui, .. } = state;
         let mut all_ok = true;
         for s in surfaces.iter_mut() {
@@ -868,9 +892,10 @@ impl App {
             let (w, h) = (s.width, s.height);
             if !s.bg_loaded {
                 s.bg_loaded = true;
-                if let Some(path) = &bg_path {
-                    s.bg = lock::load_wallpaper(path, w, h);
-                }
+                let resolved =
+                    wallpaper::lock_background(&self.config.lock, s.output_name.as_deref());
+                s.current_bg = resolved.clone();
+                s.bg = resolved.and_then(|path| lock::load_wallpaper(&path, w, h));
             }
             self.renderer.resize(w, h);
             let has_bg = s.bg.is_some();

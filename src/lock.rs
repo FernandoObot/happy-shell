@@ -120,14 +120,88 @@ pub fn lock_power_command(cfg: &Config, key: &str) -> String {
     crate::popup::power_command(cfg, key)
 }
 
-/// Load a PNG wallpaper scaled to cover (width, height) and dimmed so the
-/// lock UI stays readable (GNOME-like).
+/// Choose the smallest DCT scale whose dimensions still cover the target
+/// (or None to decode at full size).
+fn jpeg_cover_scale(
+    w: usize,
+    h: usize,
+    target_w: usize,
+    target_h: usize,
+) -> Option<zune_jpeg::JpegScale> {
+    use zune_jpeg::JpegScale;
+    // (scale, numerator, denominator), smallest first.
+    const CANDIDATES: [(JpegScale, usize, usize); 7] = [
+        (JpegScale::Eighth, 1, 8),
+        (JpegScale::Quarter, 1, 4),
+        (JpegScale::ThreeEighths, 3, 8),
+        (JpegScale::Half, 1, 2),
+        (JpegScale::FiveEighths, 5, 8),
+        (JpegScale::ThreeQuarters, 3, 4),
+        (JpegScale::SevenEighths, 7, 8),
+    ];
+    for (scale, num, den) in CANDIDATES {
+        let sw = (w * num).div_ceil(den);
+        let sh = (h * num).div_ceil(den);
+        if sw >= target_w && sh >= target_h {
+            return Some(scale);
+        }
+    }
+    None
+}
+
+/// Decode a PNG or JPEG image (pure Rust: tiny-skia / zune-jpeg) into RGBA.
+/// JPEGs larger than the target are decoded at a reduced DCT scale so big
+/// 4K wallpapers stay fast and low-memory.
+fn decode_image(bytes: &[u8], target_w: u32, target_h: u32) -> Option<Pixmap> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Pixmap::decode_png(bytes).ok();
+    }
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(bytes));
+        dec.decode_headers().ok()?;
+        let info = dec.info()?;
+        let (ow, oh) = (info.width as usize, info.height as usize);
+        let scale = jpeg_cover_scale(ow, oh, target_w as usize, target_h as usize);
+        if let Some(scale) = scale {
+            let opts = dec.options().clone().jpeg_set_scale(Some(scale));
+            dec.set_options(opts);
+        }
+        let (w, h) = if let Some(scale) = scale {
+            dec.scaled_dimensions(scale)?
+        } else {
+            (ow, oh)
+        };
+        let pixels = dec.decode().ok()?;
+        let (w, h) = (w as u32, h as u32);
+        let count = (w as usize).checked_mul(h as usize)?;
+        let mut pm = Pixmap::new(w, h)?;
+        let dst = pm.data_mut();
+        if pixels.len() == count * 3 {
+            for i in 0..count {
+                dst[i * 4] = pixels[i * 3];
+                dst[i * 4 + 1] = pixels[i * 3 + 1];
+                dst[i * 4 + 2] = pixels[i * 3 + 2];
+                dst[i * 4 + 3] = 255;
+            }
+            return Some(pm);
+        }
+        if pixels.len() == count * 4 {
+            dst.copy_from_slice(&pixels[..count * 4]);
+            return Some(pm);
+        }
+        return None;
+    }
+    None
+}
+
+/// Load a PNG/JPEG wallpaper scaled to cover (width, height) and dimmed so
+/// the lock UI stays readable (GNOME-like).
 pub fn load_wallpaper(path: &str, width: u32, height: u32) -> Option<Pixmap> {
     if width == 0 || height == 0 {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    let src = Pixmap::decode_png(&bytes).ok()?;
+    let src = decode_image(&bytes, width, height)?;
     let (sw, sh) = (src.width() as f32, src.height() as f32);
     if sw <= 0.0 || sh <= 0.0 {
         return None;
@@ -609,6 +683,24 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_scale_covers_target() {
+        use zune_jpeg::JpegScale;
+        // 4K -> 1080p: half is the smallest scale that still covers.
+        assert_eq!(
+            jpeg_cover_scale(3840, 2160, 1920, 1080),
+            Some(JpegScale::Half)
+        );
+        // 6665x4374 -> 1080p: quarter is too narrow (1667px), three eighths covers.
+        assert_eq!(
+            jpeg_cover_scale(6665, 4374, 1920, 1080),
+            Some(JpegScale::ThreeEighths)
+        );
+        // Small image: decode at full size.
+        assert_eq!(jpeg_cover_scale(800, 600, 1920, 1080), None);
+        assert_eq!(jpeg_cover_scale(1920, 1080, 1920, 1080), None);
+    }
+
+    #[test]
     fn typing_and_errors_reset_cleanly() {
         let mut ui = test_ui();
         ui.type_char('a');
@@ -711,11 +803,8 @@ mod tests {
         let (w, h) = (1920u32, 1080u32);
         let mut r = Renderer::new(&cfg.bar.font, &cfg.bar.icon_font);
         r.resize(w, h);
-        let bg = cfg
-            .lock
-            .background
-            .as_deref()
-            .and_then(|p| load_wallpaper(p, w, h));
+        let bg = crate::wallpaper::lock_background(&cfg.lock, None)
+            .and_then(|p| load_wallpaper(&p, w, h));
         let has_bg = bg.is_some();
         if let Some(bg) = &bg {
             r.draw_pixmap(bg, 0, 0);
@@ -734,5 +823,32 @@ mod tests {
         }
         draw_lock_screen(&mut r, &cfg, &ui2, w, h, has_bg);
         r.save_png("/tmp/opencode/lock-preview-error.png").unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn live_decodes_jpeg_wallpaper() {
+        let dir = std::env::var("HOME").unwrap() + "/Imágenes/Wallpapers";
+        let jpg = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")
+                })
+            })
+            .expect("no jpg wallpaper");
+        let t = std::time::Instant::now();
+        let px =
+            load_wallpaper(jpg.to_string_lossy().as_ref(), 480, 270).expect("jpeg decode failed");
+        eprintln!(
+            "decoded {:?} -> {}x{} in {:?}",
+            jpg.file_name().unwrap(),
+            px.width(),
+            px.height(),
+            t.elapsed()
+        );
+        assert_eq!((px.width(), px.height()), (480, 270));
     }
 }

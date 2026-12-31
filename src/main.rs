@@ -11,6 +11,7 @@ mod popup;
 mod render;
 mod services;
 mod state;
+mod wallpaper;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
