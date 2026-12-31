@@ -183,3 +183,12 @@ lock {
     // Servicio PAM usado para verificar la contraseña (en Debian: "login").
     pam-service "login"
 }
+
+// Greeter de arranque con greetd ("happy-shell greeter" / setup-greeter.sh).
+// El script copia tu config a /etc/greetd/happy-shell.kdl y añade este bloque.
+greeter {
+    // Usuario que muestra e inicia sesión; vacío = primer usuario regular.
+    // user "fernando"
+    // Comando de sesión que greetd ejecuta tras autenticar.
+    session "niri-session"
+}

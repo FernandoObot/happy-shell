@@ -58,6 +58,11 @@ pub struct Renderer {
     font_system: FontSystem,
     swash: SwashCache,
     pixmap: Pixmap,
+    /// Logical (full-surface) coordinates of the pixmap's top-left corner.
+    /// Non-zero when rendering a clipped UI region, so drawing code keeps
+    /// using full-screen coordinates and tiny-skia/text clip to the region.
+    origin_x: i32,
+    origin_y: i32,
     family: String,
     icon_family: String,
     cache: HashMap<TextKey, CachedText>,
@@ -76,6 +81,8 @@ impl Renderer {
             font_system: FontSystem::new(),
             swash: SwashCache::new(),
             pixmap: Pixmap::new(1, 1).expect("1x1 pixmap"),
+            origin_x: 0,
+            origin_y: 0,
             family: family.to_string(),
             icon_family: icon_family.to_string(),
             cache: HashMap::new(),
@@ -84,6 +91,21 @@ impl Renderer {
 
     /// Resize the pixmap to the bar surface and clear it to transparent.
     pub fn resize(&mut self, width: u32, height: u32) {
+        self.resize_region(width, height, 0, 0, None);
+    }
+
+    /// Resize the pixmap to a clipped region positioned at (`origin_x`,
+    /// `origin_y`) in full-surface coordinates. Drawing code keeps using
+    /// full-surface coordinates; everything outside the region is clipped.
+    /// Clears to transparent (or to `color` when `fill` is true).
+    pub fn resize_region(
+        &mut self,
+        width: u32,
+        height: u32,
+        origin_x: i32,
+        origin_y: i32,
+        fill: Option<Rgba>,
+    ) {
         let width = width.max(1);
         let height = height.max(1);
         if self.pixmap.width() != width || self.pixmap.height() != height {
@@ -91,7 +113,26 @@ impl Renderer {
                 self.pixmap = p;
             }
         }
-        self.pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 0));
+        self.origin_x = origin_x;
+        self.origin_y = origin_y;
+        match fill {
+            Some(c) => self
+                .pixmap
+                .fill(tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)),
+            None => self.pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 0)),
+        }
+    }
+
+    /// Copy premultiplied RGBA pixels into the current pixmap (used to restore
+    /// a saved background patch before drawing the UI on top).
+    pub fn load_rgba(&mut self, src: &[u8]) {
+        let dst = self.pixmap.data_mut();
+        let n = src.len().min(dst.len());
+        dst[..n].copy_from_slice(&src[..n]);
+    }
+
+    fn transform(&self) -> Transform {
+        Transform::from_translate(-(self.origin_x as f32), -(self.origin_y as f32))
     }
 
     pub fn line_height(&self, font_size: f32) -> f32 {
@@ -111,13 +152,8 @@ impl Renderer {
             color.r, color.g, color.b, color.a,
         ));
         paint.anti_alias = true;
-        self.pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        self.pixmap
+            .fill_path(&path, &paint, FillRule::Winding, self.transform(), None);
     }
 
     /// Fill a crisp (non-antialiased) axis-aligned rectangle.
@@ -133,8 +169,7 @@ impl Renderer {
             color.r, color.g, color.b, color.a,
         ));
         paint.anti_alias = false;
-        self.pixmap
-            .fill_rect(rect, &paint, Transform::identity(), None);
+        self.pixmap.fill_rect(rect, &paint, self.transform(), None);
     }
 
     /// Stroke a rounded-rectangle outline (used for the bar's 1px border).
@@ -173,7 +208,7 @@ impl Renderer {
             ..Default::default()
         };
         self.pixmap
-            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            .stroke_path(&path, &paint, &stroke, self.transform(), None);
     }
 
     /// Draw an already-sized icon pixmap at integer coordinates (source-over).
@@ -183,8 +218,8 @@ impl Renderer {
             ..Default::default()
         };
         self.pixmap.draw_pixmap(
-            x,
-            y,
+            x - self.origin_x,
+            y - self.origin_y,
             src.as_ref(),
             &paint,
             tiny_skia::Transform::identity(),
@@ -311,8 +346,8 @@ impl Renderer {
 
         let text_color = cosmic_text::Color::rgba(color.r, color.g, color.b, 255);
         let global_alpha = color.a as u32;
-        let ox = x.round() as i32;
-        let oy = y.round() as i32;
+        let ox = x.round() as i32 - self.origin_x;
+        let oy = y.round() as i32 - self.origin_y;
         let pw = pixmap.width() as i32;
         let ph = pixmap.height() as i32;
         let data = pixmap.data_mut();
@@ -368,6 +403,32 @@ impl Renderer {
             dst[i + 1] = src[i + 1];
             dst[i + 2] = src[i];
             dst[i + 3] = src[i + 3];
+        }
+    }
+
+    /// Copy the pixmap (a clipped UI region) into a larger wl_shm ARGB8888
+    /// buffer at pixel offset (`x`, `y`) with row stride `dst_stride` pixels.
+    pub fn copy_to_argb_region(&self, dst: &mut [u8], dst_stride: usize, x: usize, y: usize) {
+        let pw = self.pixmap.width() as usize;
+        let ph = self.pixmap.height() as usize;
+        let src = self.pixmap.data();
+        if pw == 0 || ph == 0 {
+            return;
+        }
+        for row in 0..ph {
+            let mut di = ((y + row) * dst_stride + x) * 4;
+            let mut si = row * pw * 4;
+            if di + pw * 4 > dst.len() {
+                return;
+            }
+            for _ in 0..pw {
+                dst[di] = src[si + 2];
+                dst[di + 1] = src[si + 1];
+                dst[di + 2] = src[si];
+                dst[di + 3] = src[si + 3];
+                di += 4;
+                si += 4;
+            }
         }
     }
 }

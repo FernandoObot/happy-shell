@@ -6,10 +6,11 @@
 [![License](https://img.shields.io/badge/license-MIT-a8a29c)](LICENSE)
 
 Un shell ligero para [niri](https://github.com/YaLTeR/niri) en Wayland, escrito en Rust.
-Barra, launcher, notificaciones, calendario, menú de energía y modo lectura, dibujados por
-software (`tiny-skia` + `cosmic-text`) directamente sobre `wl_shm` con `wlr-layer-shell`,
-sin GTK, Qt ni Electron. Inspirado en [yami](https://github.com/Trendorin/yami): grafito
-oscuro y un solo color de acento.
+Barra, launcher, notificaciones, calendario, menú de energía, modo lectura, pantalla de
+inicio/bloqueo y **greeter de arranque para greetd**, dibujados por software (`tiny-skia` +
+`cosmic-text`) directamente sobre `wl_shm` con `wlr-layer-shell`, sin GTK, Qt ni Electron.
+Inspirado en [yami](https://github.com/Trendorin/yami): grafito oscuro y un solo color de
+acento.
 
 ![Barra de happy-shell](docs/bar.png)
 
@@ -39,6 +40,13 @@ oscuro y un solo color de acento.
   contraseña con **PAM** (`libpam.so.0` cargada en tiempo de ejecución, sin cabeceras): se abre
   con `happy-shell lock` / `Super+L` y sustituye a gtklock. Muestra errores ("Contraseña
   incorrecta") y "Comprobando…" mientras autentica.
+- **Greeter de arranque (greetd)** — la misma UI de login como pantalla de inicio real,
+  sustituyendo a GDM: `happy-shell greeter` corre dentro de una sesión mínima de niri lanzada
+  por `greetd`, autentica contra su socket IPC y arranca `niri-session`. No arranca barra,
+  bandeja, D-Bus, notificaciones ni servicios; el fondo se pinta una vez y la UI vive en
+  superficies layer-shell pequeñas con doble buffer (~25 MB RSS con dos monitores y wallpaper).
+  Sigue tu wallpaper mediante un snapshot legible por el usuario greeter (los vídeos usan el
+  color sólido). Se instala con `sudo ./setup-greeter.sh` (reversible con `--disable`).
 - **Modo lectura** — botón en la barra (`󰌵`) que cicla entre **apagado** → **luz cálida**
   (gamma con azul reducido) → **blanco y negro** (desaturación nativa de niri vía
   `layer-rule`, en GPU) → apagado.
@@ -167,6 +175,91 @@ Notas:
 - La `layer-rule` de `happy-shell-mono` es necesaria para el tercer estado del modo
   lectura (blanco y negro); sin ella ese estado no desatura nada.
 
+## Greeter de arranque (greetd)
+
+Sustituye a GDM por una sesión mínima de niri cuyo único cliente es
+`happy-shell greeter`: misma pantalla de login (wallpaper, avatar, reloj, energía,
+contraseña), autenticación delegada en `greetd` y arranque de tu sesión `niri-session`.
+
+Requisitos: `greetd` instalado (`sudo apt install greetd`, en Debian/Ubuntu ya crea la
+cuenta `_greetd`) y el binario compilado (`./install.sh` o `cargo build --release`).
+
+```sh
+cargo build --release          # o ./install.sh
+sudo ./setup-greeter.sh        # --user fernando  --vt 7  por defecto
+# reinicia para probar el greeter
+```
+
+El script es idempotente y **no reinicia tu sesión actual** (el cambio se aplica al
+reiniciar):
+
+1. Copia el binario a `/usr/local/bin/happy-shell` (el usuario greeter no puede leer
+   `~/.local/bin`).
+2. Añade la cuenta greeter (`_greetd`) a los grupos `video`, `render` e `input` para que
+   niri pueda usar GPU y entrada.
+3. Crea `/var/lib/happy-shell/greeter` (del usuario, grupo del greeter, setgid) y copia ahí
+   tu wallpaper actual. **Tu sesión mantiene ese snapshot al día** cuando skwd-wall cambia
+   el fondo (solo si el directorio existe; sin coste si no usas greeter) y el greeter lee de
+   ahí porque tu `/home` es privado. Si el fondo es un vídeo, el snapshot lo marca como tal y
+   el greeter usa el color sólido grafito.
+4. Genera:
+   - `/etc/greetd/niri.kdl`: sesión niri mínima (sin hotkey overlay, animaciones off,
+     fondo `#1b1b1f`) que lanza `happy-shell greeter` y sale con
+     `niri msg action quit --skip-confirmation` al terminar el login.
+   - `/etc/greetd/happy-shell.kdl`: copia de tu `~/.config/happy-shell/config.kdl` más un
+     bloque `greeter { user "…"; session "niri-session" }`. Si cambias la paleta o la config,
+     vuelve a ejecutar `sudo ./setup-greeter.sh` para refrescarla.
+   - `/etc/greetd/config.toml`: `[default_session]` con
+     `niri -c /etc/greetd/niri.kdl` y usuario `_greetd` (guarda la original en
+     `config.toml.happy-shell.bak`).
+   - `/etc/polkit-1/rules.d/50-happy-shell-greeter.rules`: permite a la cuenta del greeter
+     usar Suspender / Reiniciar / Apagar desde el menú de energía.
+5. Activa `greetd.service`, desactiva `gdm.service` y actualiza
+   `/etc/X11/default-display-manager`.
+
+Opciones útiles:
+
+```sh
+./setup-greeter.sh --status     # ver qué hay instalado y qué display manager está activo
+sudo ./setup-greeter.sh --disable   # vuelve a GDM y restaura la config de greetd
+happy-shell greeter-sync        # refresca el fondo del greeter a mano desde tu sesión
+```
+
+**Red de seguridad**: si el greeter no arrancara, pulsa `Ctrl+Alt+F3`, inicia sesión en la
+TTY y ejecuta `sudo ./setup-greeter.sh --disable` (o `sudo systemctl restart gdm`) y
+reinicia.
+
+Configuración del bloque `greeter`:
+
+```kdl
+greeter {
+    // Cuenta que muestra el greeter; vacío = primer usuario regular de /etc/passwd.
+    // user "fernando"
+    // Comando que greetd ejecuta tras autenticar (array cmd de start_session).
+    session "niri-session"
+}
+```
+
+Detalles de implementación:
+
+- **Protocolo greetd** (`src/greetd.rs`): JSON con prefijo de longitud u32 nativa;
+  `create_session` → `auth_message` (responde a `secret`/`visible` con la contraseña y
+  confirma los mensajes `info`/`error` con `null`) → `success` → `start_session`.
+  Cada intento abre una conexión nueva; los errores de autenticación vuelven a la UI como
+  «Contraseña incorrecta» y los errores generales como «No se pudo iniciar sesión».
+- **Sin servicios**: el modo greeter no crea el socket IPC, ni la bandeja, ni el servidor de
+  notificaciones, ni hilos de audio/red/bluetooth/MPRIS/niri; solo Wayland, el socket de
+  greetd y un timer de 1 s para el reloj.
+- **Memoria**: el fondo (wallpaper atenuado o color sólido) es una superficie
+  `background` estática pintada una vez; la barra superior, el bloque central y el menú de
+  energía son superficies `overlay` transparentes pequeñas con su propio pool shm (doble
+  buffer automático). Un cambio de estado solo redibuja y daña esos rectángulos, no el frame
+  completo; `mallopt` mantiene las asignaciones grandes en `mmap` para devolverlas al
+  sistema al instante.
+- **Salida limpia**: cuando greetd acepta `start_session`, el greeter hace flush del último
+  frame y termina con código 0; el wrapper de niri lo detecta y sale, y greetd inicia la
+  sesión del usuario.
+
 ## Configuración
 
 Se lee `$XDG_CONFIG_HOME/happy-shell/config.kdl` (o `~/.config/happy-shell/config.kdl`) si
@@ -176,8 +269,9 @@ existe; si no, se usan los valores por defecto. También puedes pasar `--config 
 happy-shell --print-config > ~/.config/happy-shell/config.kdl
 ```
 
-La config tiene cuatro bloques: `palette { ... }`, `bar { ... }`,
-`modules { <widget> { ... } }` y `lock { ... }` (pantalla de inicio/bloqueo).
+La config tiene cinco bloques: `palette { ... }`, `bar { ... }`,
+`modules { <widget> { ... } }`, `lock { ... }` (pantalla de inicio/bloqueo) y
+`greeter { ... }` (greeter de greetd).
 Ejemplo completo y comentado en [`config/config.kdl`](config/config.kdl).
 
 ```kdl
@@ -225,6 +319,11 @@ lock {
     // avatar "/ruta/a/mi-avatar.png"  // vacío = automático (AccountsService, ~/.face)
     pam-service "login"   // servicio PAM para verificar la contraseña
 }
+
+greeter {
+    // user "fernando"    // vacío = primer usuario regular de /etc/passwd
+    session "niri-session"
+}
 ```
 
 ### Módulos disponibles
@@ -263,6 +362,8 @@ Una cadena vacía (`click ""`) desactiva la acción por defecto.
 | `happy-shell reading` | cicla el modo lectura (apagado → luz cálida → blanco y negro) |
 | `happy-shell lock` | bloquea la sesión (pantalla de inicio/bloqueo) |
 | `happy-shell close` | cierra cualquier popup |
+| `happy-shell greeter` | modo greeter (lo arranca greetd dentro de niri; usa `--config`) |
+| `happy-shell greeter-sync` | copia tu wallpaper actual al snapshot del greeter |
 | `happy-shell --print-config` | imprime la config de ejemplo |
 | `happy-shell --config <ruta>` | usa otra config |
 | `happy-shell --version` / `--help` | versión / ayuda |
@@ -296,6 +397,17 @@ Medido en release con dos monitores (1440×900 + 1920×1080) y todos los widgets
 | Binario (stripped) | ~5.9 MB |
 | Objetivo de diseño | < 50 MB |
 
+Greeter de arranque (`happy-shell greeter`, sin barra ni servicios):
+
+| Escenario | RSS | Detalle |
+|---|---|---|
+| Dos monitores + wallpaper PNG + avatar | **~24.9 MB** | 14.5 MB son buffers shm (13.5 MB de fondo + UI pequeña); PSS ~18 MB |
+| Un monitor pequeño (niri anidado) | ~14.5 MB | sin barra de sesión ni helpers |
+| Fondo sólido (vídeo / sin snapshot) | ~1 MB menos | la superficie de fondo es color plano |
+
+El compositor que aloja al greeter es una instancia mínima de niri (sin `--session`, sin
+D-Bus, animaciones off), aparte del proceso `happy-shell greeter`.
+
 ## Estructura
 
 ```
@@ -303,7 +415,9 @@ src/
 ├── main.rs            # bucle de eventos (calloop + Wayland + canales + tick de 1 s)
 ├── app.rs             # estado Wayland: superficies, teclado/ratón, overlays, acciones, gamma, lock
 ├── lock.rs            # UI de inicio/bloqueo tipo GNOME (wallpaper PNG/JPEG, avatar circular, campo, energía)
-├── wallpaper.rs       # fondo actual de skwd-wall por monitor (outputs.json, vídeos -> colores)
+├── greeter.rs         # modo `happy-shell greeter`: UI mínima por superficies layer-shell para greetd
+├── greetd.rs          # cliente IPC de greetd (create_session → auth_message → start_session)
+├── wallpaper.rs       # fondo skwd-wall por monitor + snapshot legible por el greeter
 ├── pam.rs             # autenticación PAM vía dlopen(libpam.so.0) sin cabeceras
 ├── bar.rs             # layout de la barra, widgets, gauges, separadores y zonas clicables
 ├── popup.rs           # launcher (cuadrícula), calendario, menú de energía y toasts
@@ -326,7 +440,10 @@ src/
 ```
 
 Dependencias principales: `smithay-client-toolkit`, `calloop`, `tiny-skia`, `cosmic-text`,
-`kdl`, `niri-ipc`, `zbus`, `chrono`, `anyhow`.
+`kdl`, `niri-ipc`, `zbus`, `serde`/`serde_json`, `chrono`, `anyhow`, `zune-jpeg`.
+
+Archivos del greeter: `setup-greeter.sh` y las plantillas `greeter/niri.kdl.in`,
+`greeter/config.toml.in` y `greeter/polkit.rules.in`.
 
 ## Roadmap
 
@@ -338,7 +455,9 @@ Dependencias principales: `smithay-client-toolkit`, `calloop`, `tiny-skia`, `cos
 - [x] **Fase 4** — script `install.sh` y documentación.
 - [x] **Fase 5** — pantalla de inicio/bloqueo tipo GNOME con `ext-session-lock-v1` y PAM
   (`happy-shell lock`, `Super+L`).
-- [ ] **Fase 5b** — greeter de arranque real con greetd (sustituir GDM).
+- [x] **Fase 5b** — greeter de arranque real con greetd (sustituir GDM): `happy-shell greeter`,
+  cliente IPC greetd, config mínima de niri, `setup-greeter.sh`, snapshot de wallpaper y
+  regla polkit para el menú de energía.
 - [ ] **Ideas futuras** — tooltips hover, más popups (volumen, red, bluetooth).
 
 ## Créditos

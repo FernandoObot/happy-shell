@@ -1,0 +1,15 @@
+// Allow the happy-shell greeter account to use the power menu (Suspend /
+// Reboot / Power off) at the login screen. Installed by setup-greeter.sh.
+polkit.addRule(function(action, subject) {
+    if (subject.user != "@GREETER_USER@") {
+        return;
+    }
+    if (action.id == "org.freedesktop.login1.power-off" ||
+        action.id == "org.freedesktop.login1.power-off-multiple-sessions" ||
+        action.id == "org.freedesktop.login1.reboot" ||
+        action.id == "org.freedesktop.login1.reboot-multiple-sessions" ||
+        action.id == "org.freedesktop.login1.suspend" ||
+        action.id == "org.freedesktop.login1.suspend-multiple-sessions") {
+        return polkit.Result.YES;
+    }
+});

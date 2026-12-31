@@ -1,6 +1,8 @@
 mod app;
 mod bar;
 mod config;
+mod greetd;
+mod greeter;
 mod icons;
 mod ipc;
 mod launcher;
@@ -59,6 +61,10 @@ COMMANDS (sent to the running instance; useful for compositor keybindings):
     lock           Lock the session (GNOME-style login / lock screen)
     close          Close any open popup
 
+LOCAL MODES:
+    greeter        Run the greetd login screen (started by greetd inside niri)
+    greeter-sync   Mirror the current skwd wallpaper for the greeter
+
 OPTIONS:
     -c, --config <PATH>    Path to the KDL config file
         --print-config     Print an example config to stdout
@@ -74,15 +80,21 @@ otherwise built-in defaults apply.",
 enum Cli {
     Run(Option<PathBuf>),
     Command(String),
+    Greeter(Option<PathBuf>),
+    GreeterSync,
 }
 
 fn parse_args() -> Result<Cli> {
     let mut config_path = None;
+    let mut mode: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "launcher" | "power" | "calendar" | "reading" | "lock" | "close" => {
                 return Ok(Cli::Command(arg));
+            }
+            "greeter" | "greeter-sync" => {
+                mode = Some(arg);
             }
             "-c" | "--config" => {
                 let path = args.next().context("--config requires a path")?;
@@ -107,7 +119,11 @@ fn parse_args() -> Result<Cli> {
             }
         }
     }
-    Ok(Cli::Run(config_path))
+    match mode.as_deref() {
+        Some("greeter") => Ok(Cli::Greeter(config_path)),
+        Some("greeter-sync") => Ok(Cli::GreeterSync),
+        _ => Ok(Cli::Run(config_path)),
+    }
 }
 
 fn run(config_path: Option<&Path>) -> Result<()> {
@@ -243,6 +259,18 @@ fn main() {
         Ok(Cli::Run(config_path)) => {
             if let Err(err) = run(config_path.as_deref()) {
                 eprintln!("happy-shell: {err:#}");
+                std::process::exit(1);
+            }
+        }
+        Ok(Cli::Greeter(config_path)) => {
+            if let Err(err) = greeter::run(config_path.as_deref()) {
+                eprintln!("happy-shell greeter: {err:#}");
+                std::process::exit(1);
+            }
+        }
+        Ok(Cli::GreeterSync) => {
+            if let Err(err) = wallpaper::sync_greeter_snapshot_from_home() {
+                eprintln!("happy-shell: greeter wallpaper sync failed: {err}");
                 std::process::exit(1);
             }
         }

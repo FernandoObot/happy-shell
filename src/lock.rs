@@ -85,28 +85,87 @@ pub fn current_clock_text() -> String {
     )
 }
 
+/// A local account entry from /etc/passwd.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserInfo {
+    pub username: String,
+    pub full_name: String,
+    pub home: PathBuf,
+    pub shell: String,
+    pub uid: u32,
+}
+
+fn parse_passwd_line(line: &str) -> Option<UserInfo> {
+    let mut it = line.split(':');
+    let username = it.next()?;
+    let _pw = it.next()?;
+    let uid: u32 = it.next()?.parse().ok()?;
+    let _gid = it.next()?;
+    let gecos = it.next().unwrap_or("");
+    let home = PathBuf::from(it.next()?);
+    let shell = it.next().unwrap_or("").to_string();
+    if username.is_empty() {
+        return None;
+    }
+    let full = gecos.split(',').next().unwrap_or("").trim();
+    let full_name = if full.is_empty() {
+        username.to_string()
+    } else {
+        full.to_string()
+    };
+    Some(UserInfo {
+        username: username.to_string(),
+        full_name,
+        home,
+        shell,
+        uid,
+    })
+}
+
+fn user_from_passwd_text(text: &str, username: &str) -> Option<UserInfo> {
+    text.lines()
+        .filter_map(parse_passwd_line)
+        .find(|u| u.username == username)
+}
+
+fn is_regular_user(user: &UserInfo) -> bool {
+    let shell = Path::new(&user.shell)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    (1000..60000).contains(&user.uid)
+        && !matches!(shell, "nologin" | "false" | "sync" | "shutdown" | "halt")
+}
+
+fn default_regular_user_in(text: &str) -> Option<UserInfo> {
+    let mut users: Vec<UserInfo> = text
+        .lines()
+        .filter_map(parse_passwd_line)
+        .filter(is_regular_user)
+        .collect();
+    users.sort_by_key(|u| u.uid);
+    users.into_iter().next()
+}
+
+/// Look up a local account in /etc/passwd.
+pub fn passwd_user(username: &str) -> Option<UserInfo> {
+    let text = std::fs::read_to_string("/etc/passwd").ok()?;
+    user_from_passwd_text(&text, username)
+}
+
+/// First regular human account (uid 1000..60000, usable login shell).
+pub fn default_regular_user() -> Option<UserInfo> {
+    let text = std::fs::read_to_string("/etc/passwd").ok()?;
+    default_regular_user_in(&text)
+}
+
 /// (username, full display name) for the current user (GECOS name from /etc/passwd).
 pub fn user_identity() -> (String, String) {
     let username = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "usuario".to_string());
-    let full = std::fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                let mut it = line.split(':');
-                let name = it.next()?;
-                if name != username {
-                    return None;
-                }
-                let _pw = it.next()?;
-                let _uid = it.next()?;
-                let _gid = it.next()?;
-                let gecos = it.next().unwrap_or("");
-                let gecos = gecos.split(',').next().unwrap_or("").trim();
-                (!gecos.is_empty()).then(|| gecos.to_string())
-            })
-        })
+    let full = passwd_user(&username)
+        .map(|u| u.full_name)
         .unwrap_or_else(|| username.clone());
     (username, full)
 }
@@ -275,7 +334,11 @@ fn avatar_path_in(
 
 /// Resolve the avatar image path: config -> AccountsService -> ~/.face(.icon).
 pub fn avatar_path(cfg: &LockConfig, username: &str) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // Resolve the target user's home from /etc/passwd: in the greeter the
+    // process runs as the greeter account, but ~/.face belongs to the user.
+    let home = passwd_user(username)
+        .map(|u| u.home)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     avatar_path_in(
         cfg,
         username,
@@ -874,6 +937,27 @@ mod tests {
         assert_eq!(px.red(), px.green());
         assert_eq!(px.green(), px.blue());
         assert!(load_wallpaper("/nonexistent/x.png", 64, 36).is_none());
+    }
+
+    #[test]
+    fn passwd_lookup_and_default_regular_user() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+_systemd:x:999:999::/:/usr/sbin/nologin\n\
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n\
+fernando:x:1000:1000:Luis Fernando Gutierrez Arellano,,,:/home/fernando:/bin/bash\n\
+invitado:x:1001:1001:Invitado:/home/invitado:/bin/sh\n";
+        let u = user_from_passwd_text(passwd, "fernando").unwrap();
+        assert_eq!(u.uid, 1000);
+        assert_eq!(u.full_name, "Luis Fernando Gutierrez Arellano");
+        assert_eq!(u.home, PathBuf::from("/home/fernando"));
+        assert_eq!(u.shell, "/bin/bash");
+        // The first regular account (not root/system/nologin) wins.
+        let def = default_regular_user_in(passwd).unwrap();
+        assert_eq!(def.username, "fernando");
+        assert!(user_from_passwd_text(passwd, "nadie").is_none());
+        // Accounts with gecos empty fall back to the username.
+        let anon = user_from_passwd_text("anon:x:1002:1002::/home/anon:/bin/sh", "anon").unwrap();
+        assert_eq!(anon.full_name, "anon");
     }
 
     #[test]

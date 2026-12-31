@@ -371,6 +371,7 @@ dependencies = [
  "libc",
  "libloading",
  "niri-ipc",
+ "serde",
  "serde_json",
  "smithay-client-toolkit",
  "tiny-skia",

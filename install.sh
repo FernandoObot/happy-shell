@@ -156,6 +156,8 @@ Para usarlo como shell en niri, añade a ~/.config/niri/config.kdl:
     }
 
 Notas:
+  - Para usar happy-shell como greeter de greetd (sustituir GDM):
+      sudo ./setup-greeter.sh
   - Si aún tienes waybar, quita su spawn-at-startup.
   - Para que las notificaciones las dibuje happy-shell, detén mako (o quítalo del arranque).
   - Fuentes recomendadas: Terminess Nerd Font Mono (texto) y JetBrainsMono Nerd Font (iconos).

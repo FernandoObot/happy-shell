@@ -4,6 +4,7 @@ use std::io::{Seek, SeekFrom};
 use std::os::fd::AsFd;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Local;
 use niri_ipc::{Event, Workspace};
@@ -205,6 +206,10 @@ pub struct App {
     sys_poller: sys::Poller,
     /// Wakes the polling services (bluetooth, network, mpris) right after a click.
     refreshers: Vec<std::sync::mpsc::Sender<()>>,
+    /// Last skwd-wall state mirrored into the greeter snapshot (mtime stamp).
+    greeter_sync_stamp: Option<(u128, u128)>,
+    /// Guards against overlapping snapshot copies on a background thread.
+    greeter_sync_busy: Arc<AtomicBool>,
 }
 
 impl App {
@@ -259,6 +264,8 @@ impl App {
             widgets: Widgets::default(),
             sys_poller: sys::Poller::default(),
             refreshers: Vec::new(),
+            greeter_sync_stamp: None,
+            greeter_sync_busy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -367,6 +374,47 @@ impl App {
         }
         if self.sys_poller.poll(&mut self.widgets.sys, &self.config) {
             self.dirty = true;
+        }
+        self.maybe_sync_greeter_wallpaper();
+    }
+
+    /// Keep the greeter's world-readable wallpaper snapshot in sync with
+    /// skwd-wall. Does nothing unless the snapshot directory exists (i.e.
+    /// the greeter was installed), and only spawns a short-lived copy thread
+    /// when skwd's state files actually changed.
+    fn maybe_sync_greeter_wallpaper(&mut self) {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let dest = wallpaper::greeter_snapshot_dir();
+        if !dest.is_dir() {
+            return;
+        }
+        let source = std::path::PathBuf::from(home)
+            .join(".cache")
+            .join("skwd-wall-v2");
+        let Some(stamp) = wallpaper::snapshot_stamp(&source) else {
+            return;
+        };
+        if self.greeter_sync_stamp == Some(stamp) {
+            return;
+        }
+        if self.greeter_sync_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.greeter_sync_stamp = Some(stamp);
+        let busy = self.greeter_sync_busy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("greeter-wallpaper".into())
+            .spawn(move || {
+                if let Err(err) = wallpaper::sync_greeter_snapshot(&source, &dest) {
+                    eprintln!("happy-shell: greeter wallpaper sync: {err}");
+                }
+                busy.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.greeter_sync_busy.store(false, Ordering::Release);
+            self.greeter_sync_stamp = None;
         }
     }
 

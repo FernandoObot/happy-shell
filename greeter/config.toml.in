@@ -1,0 +1,11 @@
+# Managed by happy-shell setup-greeter.sh (happy-shell greeter).
+# Original file (if any) is kept as config.toml.happy-shell.bak.
+
+[terminal]
+vt = @VT@
+switch = true
+
+[default_session]
+command = "@NIRI_BIN@ -c @NIRI_CONFIG@"
+user = "@GREETER_USER@"
+service = "greetd-greeter"

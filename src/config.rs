@@ -297,6 +297,24 @@ impl Default for LockConfig {
     }
 }
 
+/// Options for the greetd greeter mode (`happy-shell greeter`).
+#[derive(Debug, Clone)]
+pub struct GreeterConfig {
+    /// User to log in as; None = first regular user in /etc/passwd.
+    pub user: Option<String>,
+    /// Session command passed to greetd's start_session.
+    pub session: String,
+}
+
+impl Default for GreeterConfig {
+    fn default() -> Self {
+        Self {
+            user: None,
+            session: "niri-session".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub palette: Palette,
@@ -304,6 +322,7 @@ pub struct Config {
     /// Per-widget options, keyed by module name.
     pub widgets: HashMap<String, WidgetCfg>,
     pub lock: LockConfig,
+    pub greeter: GreeterConfig,
 }
 
 impl Config {
@@ -369,8 +388,23 @@ impl Config {
         if let Some(node) = doc.get("lock") {
             apply_lock(&mut cfg.lock, node)?;
         }
+        if let Some(node) = doc.get("greeter") {
+            apply_greeter(&mut cfg.greeter, node)?;
+        }
         Ok(cfg)
     }
+}
+
+fn apply_greeter(greeter: &mut GreeterConfig, node: &KdlNode) -> Result<()> {
+    if let Some(v) = string_entry(node, "user")? {
+        greeter.user = (!v.trim().is_empty()).then_some(v.trim().to_string());
+    }
+    if let Some(v) = string_entry(node, "session")? {
+        if !v.trim().is_empty() {
+            greeter.session = v.trim().to_string();
+        }
+    }
+    Ok(())
 }
 
 fn apply_lock(lock: &mut LockConfig, node: &KdlNode) -> Result<()> {
@@ -766,6 +800,21 @@ mod tests {
         let empty = Config::parse("lock { background \"\"; avatar \"\" }").unwrap();
         assert!(empty.lock.background.is_none());
         assert!(empty.lock.avatar.is_none());
+    }
+
+    #[test]
+    fn parses_greeter_options() {
+        let cfg = Config::parse(r#"greeter { user "fernando"; session "/usr/bin/niri-session" }"#)
+            .unwrap();
+        assert_eq!(cfg.greeter.user.as_deref(), Some("fernando"));
+        assert_eq!(cfg.greeter.session, "/usr/bin/niri-session");
+        let defaults = Config::default();
+        assert!(defaults.greeter.user.is_none());
+        assert_eq!(defaults.greeter.session, "niri-session");
+        // Empty values fall back to defaults instead of clearing them.
+        let empty = Config::parse("greeter { user \"\"; session \"\" }").unwrap();
+        assert!(empty.greeter.user.is_none());
+        assert_eq!(empty.greeter.session, "niri-session");
     }
 
     #[test]
