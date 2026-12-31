@@ -66,11 +66,14 @@ modules {
         format "cpu {gauge} {usage}%"
         gauge 6
         interval 2
+        // Clic izquierdo (por defecto): activa/desactiva el monitor en vivo
+        // (cpu, ram y temp se actualizan 4 veces por segundo).
         click-right "kitty -e btop"
     }
     memory {
         format "ram {gauge} {used:0.1f}G"
         gauge 6
+        // Clic izquierdo (por defecto): monitor en vivo.
         click-right "kitty -e btop"
     }
     temperature {
@@ -79,6 +82,7 @@ modules {
         format "temp {gauge} {temperatureC}°C"
         format-critical "temp {gauge} {temperatureC}°C"
         gauge 6
+        // Clic izquierdo (por defecto): monitor en vivo.
         click-right "kitty -e btop"
     }
     bluetooth {
@@ -101,7 +105,7 @@ modules {
         gauge 0
         click "wpctl set-mute @DEFAULT_SINK@ toggle"
         click-right "pavucontrol"
-        scroll-up "wpctl set-volume @DEFAULT_SINK@ 5%+"
+        scroll-up "wpctl set-volume -l 2.0 @DEFAULT_SINK@ 5%+" // tope 200 % (-l 2.0)
         scroll-down "wpctl set-volume @DEFAULT_SINK@ 5%-"
     }
     reading {

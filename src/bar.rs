@@ -1,3 +1,4 @@
+use chrono::Local;
 use cosmic_text::Weight;
 use niri_ipc::Workspace;
 
@@ -29,6 +30,8 @@ const NET_WIFI: &str = "󰖩";
 const NET_ETH: &str = "󰈀 wired";
 const NET_DISCONNECTED: &str = "󰤮";
 const VOL_FMT: &str = "{icon} {volume}%";
+/// Maximum sink volume allowed by the scroll-up action (200 %).
+const VOLUME_MAX: u8 = 200;
 const VOL_MUTED: &str = "󰖁";
 const VOL_ICONS: &[&str] = &["󰕿", "󰖀", "󰕾"];
 const MIC_FMT: &str = "{format_source}";
@@ -100,6 +103,8 @@ pub enum Action {
     LockPowerCommand(String),
     /// Cycle to the next desktop session in the greeter.
     SessionCycle,
+    /// Toggle fast live polling of CPU / memory / temperature.
+    ToggleLiveMonitor,
     /// Toggle the warm reading / night-light mode.
     ToggleReading,
     /// Scroll the launcher grid by N rows.
@@ -118,6 +123,8 @@ pub struct HitActions {
     pub right_click: Option<Action>,
     pub scroll_up: Option<Action>,
     pub scroll_down: Option<Action>,
+    /// Text shown in a small tooltip while the pointer hovers this region.
+    pub tooltip: Option<String>,
 }
 
 impl HitActions {
@@ -470,7 +477,7 @@ fn draw_content(
         }
     }
     let w = cx - x;
-    if w > 0.0 && !content.actions.is_empty() {
+    if w > 0.0 && (!content.actions.is_empty() || content.actions.tooltip.is_some()) {
         hits.push(Hit {
             x,
             y: 0.0,
@@ -586,6 +593,8 @@ fn widget_actions(ctx: &Ctx, name: &str) -> HitActions {
                 "power" => Some(Action::OpenPopup(PopupRequest::Power)),
                 "launcher" => Some(Action::OpenPopup(PopupRequest::Launcher)),
                 "reading" => Some(Action::ToggleReading),
+                // Click on the system stats starts/stops live monitoring.
+                "cpu" | "memory" | "temperature" => Some(Action::ToggleLiveMonitor),
                 "volume" | "pulseaudio" => cmd("wpctl set-mute @DEFAULT_SINK@ toggle"),
                 "microphone" | "pulseaudio#microphone" => {
                     cmd("wpctl set-mute @DEFAULT_SOURCE@ toggle")
@@ -611,7 +620,8 @@ fn widget_actions(ctx: &Ctx, name: &str) -> HitActions {
             &wc,
             "scroll-up",
             match name {
-                "volume" | "pulseaudio" => cmd("wpctl set-volume @DEFAULT_SINK@ 5%+"),
+                // WirePlumber clamps the resulting volume at 200 %.
+                "volume" | "pulseaudio" => cmd("wpctl set-volume -l 2.0 @DEFAULT_SINK@ 5%+"),
                 _ => None,
             },
         ),
@@ -623,6 +633,7 @@ fn widget_actions(ctx: &Ctx, name: &str) -> HitActions {
                 _ => None,
             },
         ),
+        tooltip: None,
     }
 }
 
@@ -699,6 +710,129 @@ fn format_minutes(minutes: u32) -> String {
 }
 
 fn widget_content(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
+    let mut content = widget_content_inner(ctx, name)?;
+    content.actions.tooltip = widget_tooltip(ctx, name);
+    Some(content)
+}
+
+/// Hover tooltip text for a widget (empty widgets return None).
+fn widget_tooltip(ctx: &Ctx, name: &str) -> Option<String> {
+    let w = ctx.widgets;
+    let live = if w.live_monitor {
+        " · monitor en vivo (clic para detener)"
+    } else {
+        ""
+    };
+    let text = match name {
+        "cpu" => format!("CPU: {}%{live}", w.sys.cpu_usage),
+        "memory" => {
+            let used = w.sys.mem_used as f64 / 1_073_741_824.0;
+            let total = w.sys.mem_total as f64 / 1_073_741_824.0;
+            let pct = if total > 0.0 {
+                used / total * 100.0
+            } else {
+                0.0
+            };
+            format!("RAM: {used:.1} GB / {total:.1} GB ({pct:.0}%){live}")
+        }
+        "temperature" => format!("Temperatura: {} °C{live}", w.sys.temp_c?),
+        "backlight" => format!("Brillo: {}%", w.sys.backlight_percent?),
+        "volume" | "pulseaudio" => {
+            let v = w.audio.sink_volume;
+            if w.audio.sink_muted {
+                format!("Volumen: silenciado ({v}%)")
+            } else if v >= VOLUME_MAX {
+                format!("Volumen: {v}% (máximo)")
+            } else {
+                format!("Volumen: {v}%")
+            }
+        }
+        "microphone" | "pulseaudio#microphone" => {
+            if w.audio.source_muted {
+                "Micrófono: silenciado".to_string()
+            } else {
+                "Micrófono: activo".to_string()
+            }
+        }
+        "battery" => {
+            let bat = &w.sys.battery;
+            if !bat.present {
+                return None;
+            }
+            let state = match bat.status {
+                BatteryStatus::Charging => "cargando".to_string(),
+                BatteryStatus::Full => "completa".to_string(),
+                BatteryStatus::NotCharging => "enchufada, sin cargar".to_string(),
+                BatteryStatus::Discharging => match bat.minutes_left {
+                    Some(min) => format!("{} restantes", format_minutes(min)),
+                    None => "descargando".to_string(),
+                },
+                BatteryStatus::Unknown => String::new(),
+            };
+            if state.is_empty() {
+                format!("Batería: {}%", bat.capacity)
+            } else {
+                format!("Batería: {}% · {state}", bat.capacity)
+            }
+        }
+        "network" => match w.network.kind {
+            NetworkKind::Wifi => match w.network.name.as_deref().filter(|s| !s.is_empty()) {
+                Some(essid) => format!("Wi-Fi: {essid}"),
+                None => "Wi-Fi conectado".to_string(),
+            },
+            NetworkKind::Ethernet => match w.network.name.as_deref().filter(|s| !s.is_empty()) {
+                Some(dev) => format!("Red: {dev}"),
+                None => "Red cableada".to_string(),
+            },
+            NetworkKind::Disconnected => "Sin conexión".to_string(),
+        },
+        "bluetooth" => {
+            let bt = &w.bluetooth;
+            if !bt.powered {
+                "Bluetooth: apagado".to_string()
+            } else if bt.connected.is_empty() {
+                "Bluetooth: encendido".to_string()
+            } else {
+                format!("Bluetooth: {}", bt.connected.join(", "))
+            }
+        }
+        "clock" => format!(
+            "{} · clic para abrir el calendario",
+            Local::now().format("%d/%m/%Y %H:%M")
+        ),
+        "reading" => match w.reading {
+            crate::state::ReadingMode::Off => "Modo lectura: apagado".to_string(),
+            crate::state::ReadingMode::Warm => "Modo lectura: luz cálida".to_string(),
+            crate::state::ReadingMode::Mono => "Modo lectura: blanco y negro".to_string(),
+        },
+        "mpris" => {
+            let m = &w.mpris;
+            if !m.active || m.status == PlaybackStatus::Stopped {
+                return None;
+            }
+            if m.artist.is_empty() {
+                m.title.clone()
+            } else {
+                format!("{} — {}", m.title, m.artist)
+            }
+        }
+        "media-prev" => "Anterior".to_string(),
+        "media-play" | "media-pause" => {
+            if w.mpris.active && w.mpris.status == PlaybackStatus::Playing {
+                "Pausar".to_string()
+            } else {
+                "Reproducir".to_string()
+            }
+        }
+        "media-next" => "Siguiente".to_string(),
+        "launcher" => "Lanzador de aplicaciones".to_string(),
+        "power" => "Menú de energía".to_string(),
+        _ => return None,
+    };
+    Some(text)
+}
+
+fn widget_content_inner(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
     let w = ctx.widgets;
     let pal = &ctx.cfg.palette;
     let fg = pal.fg;
@@ -1119,6 +1253,7 @@ fn draw_workspaces(
             h: height,
             actions: HitActions {
                 click: Some(Action::FocusWorkspace(item.id)),
+                tooltip: Some(format!("Escritorio {}", item.label)),
                 ..Default::default()
             },
         });
@@ -1188,6 +1323,11 @@ fn draw_tray(renderer: &mut Renderer, ctx: &Ctx, start_x: f32, height: f32, hits
                 }),
             ),
         };
+        let tooltip = if item.title.trim().is_empty() {
+            "Bandeja del sistema".to_string()
+        } else {
+            item.title.clone()
+        };
         hits.push(Hit {
             x,
             y: 0.0,
@@ -1196,6 +1336,7 @@ fn draw_tray(renderer: &mut Renderer, ctx: &Ctx, start_x: f32, height: f32, hits
             actions: HitActions {
                 click,
                 right_click,
+                tooltip: Some(tooltip),
                 ..Default::default()
             },
         });
@@ -1458,5 +1599,180 @@ mod tests {
             clock: "12:34",
         };
         assert!(widget_content(&ctx, "bluetooth").is_none());
+    }
+    #[test]
+    fn default_actions_toggle_live_monitor_and_cap_volume() {
+        let cfg = Config::default();
+        let widgets = Widgets::default();
+        let ctx = Ctx {
+            cfg: &cfg,
+            widgets: &widgets,
+            workspaces: &[],
+            clock: "12:00",
+        };
+        for name in ["cpu", "memory", "temperature"] {
+            let actions = widget_actions(&ctx, name);
+            assert!(
+                matches!(actions.click, Some(Action::ToggleLiveMonitor)),
+                "{name} click should toggle live monitor"
+            );
+        }
+        let volume = widget_actions(&ctx, "volume");
+        match volume.scroll_up {
+            Some(Action::Run(cmd)) => {
+                assert!(cmd.contains("-l 2.0"), "missing 200% clamp: {cmd}");
+                assert!(cmd.contains("@DEFAULT_SINK@"));
+                assert!(cmd.contains("5%+"));
+            }
+            other => panic!("unexpected scroll-up action: {other:?}"),
+        }
+        match volume.scroll_down {
+            Some(Action::Run(cmd)) => assert!(cmd.contains("5%-")),
+            other => panic!("unexpected scroll-down action: {other:?}"),
+        }
+        // A custom click in the config still overrides the default.
+        let custom = Config::parse(r##"modules { cpu { click "echo custom" } }"##).unwrap();
+        let cctx = Ctx {
+            cfg: &custom,
+            widgets: &widgets,
+            workspaces: &[],
+            clock: "12:00",
+        };
+        assert!(matches!(
+            widget_actions(&cctx, "cpu").click,
+            Some(Action::Run(ref c)) if c == "echo custom"
+        ));
+    }
+
+    #[test]
+    fn tooltips_report_widget_values() {
+        let cfg = Config::default();
+        let mut w = Widgets::default();
+        w.sys.cpu_usage = 42;
+        w.sys.mem_total = 8 * 1_073_741_824;
+        w.sys.mem_used = 2 * 1_073_741_824;
+        w.sys.temp_c = Some(37);
+        w.sys.backlight_percent = Some(73);
+        w.audio.sink_volume = 130;
+        w.sys.battery.present = true;
+        w.sys.battery.capacity = 87;
+        w.sys.battery.status = BatteryStatus::Charging;
+        w.network.kind = NetworkKind::Wifi;
+        w.network.name = Some("Casa".into());
+        w.bluetooth.powered = true;
+        w.bluetooth.connected = vec!["Mouse".into()];
+        w.reading = crate::state::ReadingMode::Warm;
+        {
+            let ctx = Ctx {
+                cfg: &cfg,
+                widgets: &w,
+                workspaces: &[],
+                clock: "12:00",
+            };
+            assert_eq!(widget_tooltip(&ctx, "cpu").as_deref(), Some("CPU: 42%"));
+            assert_eq!(
+                widget_tooltip(&ctx, "memory").as_deref(),
+                Some("RAM: 2.0 GB / 8.0 GB (25%)")
+            );
+            assert_eq!(
+                widget_tooltip(&ctx, "temperature").as_deref(),
+                Some("Temperatura: 37 °C")
+            );
+            assert_eq!(
+                widget_tooltip(&ctx, "backlight").as_deref(),
+                Some("Brillo: 73%")
+            );
+            assert_eq!(
+                widget_tooltip(&ctx, "volume").as_deref(),
+                Some("Volumen: 130%")
+            );
+            assert_eq!(
+                widget_tooltip(&ctx, "battery").as_deref(),
+                Some("Batería: 87% · cargando")
+            );
+            assert_eq!(
+                widget_tooltip(&ctx, "network").as_deref(),
+                Some("Wi-Fi: Casa")
+            );
+            assert_eq!(
+                widget_tooltip(&ctx, "bluetooth").as_deref(),
+                Some("Bluetooth: Mouse")
+            );
+            assert_eq!(
+                widget_tooltip(&ctx, "reading").as_deref(),
+                Some("Modo lectura: luz cálida")
+            );
+            assert!(
+                widget_tooltip(&ctx, "clock")
+                    .unwrap()
+                    .contains("clic para abrir el calendario")
+            );
+        }
+
+        // Volume cap and muted states.
+        w.audio.sink_volume = 200;
+        {
+            let ctx = Ctx {
+                cfg: &cfg,
+                widgets: &w,
+                workspaces: &[],
+                clock: "12:00",
+            };
+            assert_eq!(
+                widget_tooltip(&ctx, "volume").as_deref(),
+                Some("Volumen: 200% (máximo)")
+            );
+        }
+        w.audio.sink_muted = true;
+        {
+            let ctx = Ctx {
+                cfg: &cfg,
+                widgets: &w,
+                workspaces: &[],
+                clock: "12:00",
+            };
+            assert_eq!(
+                widget_tooltip(&ctx, "volume").as_deref(),
+                Some("Volumen: silenciado (200%)")
+            );
+        }
+
+        // Live mode is reflected in the metric tooltips.
+        w.live_monitor = true;
+        let ctx = Ctx {
+            cfg: &cfg,
+            widgets: &w,
+            workspaces: &[],
+            clock: "12:00",
+        };
+        let cpu = widget_tooltip(&ctx, "cpu").unwrap();
+        assert!(cpu.contains("CPU: 42%"));
+        assert!(cpu.contains("monitor en vivo"));
+        let temp = widget_tooltip(&ctx, "temperature").unwrap();
+        assert!(temp.contains("monitor en vivo"));
+        // Non-metric widgets do not get the live suffix.
+        assert_eq!(
+            widget_tooltip(&ctx, "backlight").as_deref(),
+            Some("Brillo: 73%")
+        );
+    }
+
+    #[test]
+    fn brightness_widget_carries_tooltip_hit() {
+        let cfg = Config::default();
+        let mut w = Widgets::default();
+        w.sys.backlight_percent = Some(64);
+        let mut r = crate::render::Renderer::new(&cfg.bar.font, &cfg.bar.icon_font);
+        let hits = draw_bar(&mut r, &cfg, &w, &[], 1200.0, 30.0, "12:00");
+        let hit = hits
+            .iter()
+            .find(|h| {
+                h.actions
+                    .tooltip
+                    .as_deref()
+                    .is_some_and(|t| t == "Brillo: 64%")
+            })
+            .expect("brightness tooltip hit");
+        assert!(hit.w > 0.0);
     }
 }

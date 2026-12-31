@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Local;
+use cosmic_text::Weight;
 use niri_ipc::{Event, Workspace};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -75,6 +76,26 @@ struct BarSurface {
     pool: Option<SlotPool>,
     pool_width: u32,
     hits: Vec<Hit>,
+}
+
+/// Pointer position on a bar (surface-local coordinates), used to refresh
+/// hover tooltips when the bar contents change.
+#[derive(Clone)]
+struct HoverState {
+    output: wl_output::WlOutput,
+    x: f32,
+    y: f32,
+}
+
+/// Small tooltip overlay shown below the bar while hovering a widget.
+struct TooltipState {
+    surface: OverlaySurface,
+    text: String,
+    /// Horizontal anchor (widget centre) in output coordinates.
+    center_x: f32,
+    top: i32,
+    want_w: u32,
+    want_h: u32,
 }
 
 /// Generic overlay layer surface (popups and notification toasts).
@@ -178,6 +199,9 @@ pub struct App {
     bars: Vec<BarSurface>,
     popup: Option<Popup>,
     toasts: Option<OverlaySurface>,
+    /// Current pointer position over a bar (for tooltips).
+    hover: Option<HoverState>,
+    tooltip: Option<TooltipState>,
     /// Output where the pointer last interacted (used to place popups).
     active_output: Option<wl_output::WlOutput>,
     /// Desktop entries for the launcher, loaded lazily.
@@ -246,6 +270,8 @@ impl App {
             bars: Vec::new(),
             popup: None,
             toasts: None,
+            hover: None,
+            tooltip: None,
             active_output: None,
             apps: None,
             app_icons: HashMap::new(),
@@ -372,10 +398,24 @@ impl App {
             self.last_clock = text;
             self.dirty = true;
         }
-        if self.sys_poller.poll(&mut self.widgets.sys, &self.config) {
+        if self.sys_poller.poll(
+            &mut self.widgets.sys,
+            &self.config,
+            self.widgets.live_monitor,
+        ) {
             self.dirty = true;
         }
         self.maybe_sync_greeter_wallpaper();
+    }
+
+    /// Timer interval for the main event loop: 1 s normally, 250 ms while the
+    /// user is watching CPU/RAM/temperature in live mode (never while locked).
+    pub fn tick_interval(&self) -> std::time::Duration {
+        if self.widgets.live_monitor && self.lock.is_none() {
+            std::time::Duration::from_millis(250)
+        } else {
+            std::time::Duration::from_secs(1)
+        }
     }
 
     /// Keep the greeter's world-readable wallpaper snapshot in sync with
@@ -799,6 +839,8 @@ impl App {
             return;
         }
         self.close_popup();
+        self.hover = None;
+        self.tooltip = None;
         match self.session_lock_state.lock(&self.qh) {
             Ok(session_lock) => {
                 let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
@@ -1309,6 +1351,16 @@ impl App {
                 run_detached(&cmd);
             }
             Action::DismissNotification(id) => services::notifications::close(id),
+            Action::ToggleLiveMonitor => {
+                self.widgets.live_monitor = !self.widgets.live_monitor;
+                if self.widgets.live_monitor {
+                    // Immediate sample on click; the main timer then switches
+                    // to 250 ms ticks on its next wake-up.
+                    self.sys_poller
+                        .poll(&mut self.widgets.sys, &self.config, true);
+                }
+                self.dirty = true;
+            }
             Action::ToggleReading => {
                 let next = self.widgets.reading.next();
                 self.set_reading_mode(next);
@@ -1479,7 +1531,13 @@ impl App {
                 all_ok = false;
             }
         }
+        // Re-evaluate the hovered widget with the fresh hits (values may have
+        // changed while hovering), then draw the tooltip overlay.
+        self.refresh_tooltip();
         if !self.draw_popup() {
+            all_ok = false;
+        }
+        if !self.draw_tooltip() {
             all_ok = false;
         }
         if !self.draw_toasts() {
@@ -1488,6 +1546,169 @@ impl App {
         if all_ok {
             self.dirty = false;
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Hover tooltips
+    // -----------------------------------------------------------------------
+
+    fn hide_tooltip(&mut self) {
+        if self.tooltip.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    fn set_hover(&mut self, hover: Option<HoverState>) {
+        let changed = match (&self.hover, &hover) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.output != b.output || (a.x - b.x).abs() > 0.01 || (a.y - b.y).abs() > 0.01
+            }
+            _ => true,
+        };
+        if changed {
+            self.hover = hover;
+            self.refresh_tooltip();
+        }
+    }
+
+    /// Update/create/remove the tooltip for the current hover position.
+    /// Reuses the existing surface while the pointer stays on the same widget
+    /// and the new text fits, so live-updating values do not recreate layers.
+    fn refresh_tooltip(&mut self) {
+        if self.lock.is_some() || self.popup.is_some() || self.hover.is_none() {
+            self.hide_tooltip();
+            return;
+        }
+        let hover = self.hover.clone().unwrap();
+        let (text, center_x, bar_h, bar_w) = {
+            let Some(bar) = self.bars.iter().find(|b| b.output == hover.output) else {
+                self.hide_tooltip();
+                return;
+            };
+            let Some(hit) = bar.hits.iter().find(|h| h.contains(hover.x, hover.y)) else {
+                self.hide_tooltip();
+                return;
+            };
+            let Some(text) = hit.actions.tooltip.clone() else {
+                self.hide_tooltip();
+                return;
+            };
+            (
+                text,
+                self.config.bar.margin_sides as f32 + hit.x + hit.w / 2.0,
+                bar.height,
+                bar.width,
+            )
+        };
+        let out_w = self
+            .output_state
+            .info(&hover.output)
+            .and_then(|i| i.logical_size)
+            .map(|(w, _)| w)
+            .unwrap_or((bar_w as i32 + 2 * self.config.bar.margin_sides as i32).max(1));
+        let top = self.config.bar.margin_top as i32 + bar_h as i32 + 6;
+        let font_size = (self.config.bar.font_size as f32 - 1.0).max(10.0);
+        let icon_size = if self.config.bar.font_size > 0.0 {
+            self.config.bar.icon_size() * font_size / self.config.bar.font_size
+        } else {
+            font_size
+        };
+        let text_w = self
+            .renderer
+            .measure_rich(&text, font_size, icon_size, Weight::NORMAL);
+        let want_h = (self.renderer.line_height(font_size) + 10.0)
+            .ceil()
+            .max(18.0) as u32;
+        let want_w = (text_w + 28.0).ceil().max(24.0) as u32;
+
+        if let Some(tip) = self.tooltip.as_ref() {
+            let same_anchor = tip.surface.output == hover.output
+                && tip.top == top
+                && (tip.center_x - center_x).abs() < 0.5;
+            if same_anchor && tip.want_h == want_h && want_w <= tip.want_w {
+                let changed = tip.text != text;
+                if changed {
+                    if let Some(tip) = self.tooltip.as_mut() {
+                        tip.text = text;
+                        self.dirty = true;
+                    }
+                }
+                return;
+            }
+        }
+
+        self.tooltip = None;
+        let left = ((center_x - want_w as f32 / 2.0).round() as i32)
+            .clamp(0, (out_w - want_w as i32).max(0));
+        if let Some(surface) = self.create_overlay(
+            &hover.output,
+            Anchor::TOP | Anchor::LEFT,
+            want_w,
+            want_h,
+            (top, 0, 0, left),
+            KeyboardInteractivity::None,
+            "happy-shell-tooltip",
+        ) {
+            self.tooltip = Some(TooltipState {
+                surface,
+                text,
+                center_x,
+                top,
+                want_w,
+                want_h,
+            });
+            self.dirty = true;
+        }
+    }
+
+    fn draw_tooltip(&mut self) -> bool {
+        let Some(tip) = self.tooltip.as_ref() else {
+            return true;
+        };
+        if !tip.surface.configured {
+            return true;
+        }
+        let (w, h) = (tip.surface.width, tip.surface.height);
+        if w == 0 || h == 0 {
+            return true;
+        }
+        self.renderer.resize(w, h);
+        let pal = &self.config.palette;
+        let (rx, ry) = (0.5f32, 0.5f32);
+        let (rw, rh) = (w as f32 - 1.0, h as f32 - 1.0);
+        let radius = 6.0f32.min(rh / 2.0);
+        self.renderer
+            .fill_round_rect(rx, ry, rw, rh, radius, pal.surface);
+        self.renderer
+            .stroke_round_rect(rx, ry, rw, rh, radius, 1.0, pal.border);
+        let font_size = (self.config.bar.font_size as f32 - 1.0).max(10.0);
+        let icon_size = if self.config.bar.font_size > 0.0 {
+            self.config.bar.icon_size() * font_size / self.config.bar.font_size
+        } else {
+            font_size
+        };
+        let text_w = self
+            .renderer
+            .measure_rich(&tip.text, font_size, icon_size, Weight::NORMAL);
+        let tx = ((w as f32 - text_w) / 2.0).max(0.0);
+        self.renderer.draw_rich(
+            tx,
+            h as f32 / 2.0,
+            &tip.text,
+            font_size,
+            icon_size,
+            Weight::NORMAL,
+            pal.fg,
+        );
+        let tip = self.tooltip.as_mut().unwrap();
+        commit_overlay(
+            &mut tip.surface,
+            &self.renderer,
+            &self.shm,
+            &self.conn,
+            &mut self.exit,
+        )
     }
 
     fn draw_popup(&mut self) -> bool {
@@ -1853,6 +2074,16 @@ impl OutputHandler for App {
         if self.toasts.as_ref().is_some_and(|t| t.output == output) {
             self.toasts = None;
         }
+        if self
+            .tooltip
+            .as_ref()
+            .is_some_and(|t| t.surface.output == output)
+        {
+            self.tooltip = None;
+        }
+        if self.hover.as_ref().is_some_and(|h| h.output == output) {
+            self.hover = None;
+        }
         self.dirty = true;
     }
 }
@@ -1882,6 +2113,14 @@ impl LayerShellHandler for App {
             .is_some_and(|t| t.layer.wl_surface() == surface)
         {
             self.toasts = None;
+            return;
+        }
+        if self
+            .tooltip
+            .as_ref()
+            .is_some_and(|t| t.surface.layer.wl_surface() == surface)
+        {
+            self.tooltip = None;
             return;
         }
         self.bars.retain(|bar| bar.layer.wl_surface() != surface);
@@ -1978,6 +2217,22 @@ impl LayerShellHandler for App {
                 t.height = h;
             }
             t.configured = true;
+            self.dirty = true;
+            return;
+        }
+        if let Some(tip) = self
+            .tooltip
+            .as_mut()
+            .filter(|t| t.surface.layer.wl_surface() == surface)
+        {
+            let s = &mut tip.surface;
+            if w > 0 {
+                s.width = w;
+            }
+            if h > 0 {
+                s.height = h;
+            }
+            s.configured = true;
             self.dirty = true;
         }
     }
@@ -2121,6 +2376,7 @@ impl PointerHandler for App {
         let mut actions: Vec<Action> = Vec::new();
         let mut clicked_bar = false;
         let mut active_output: Option<wl_output::WlOutput> = None;
+        let mut hover_change: Option<Option<HoverState>> = None;
 
         for event in events {
             let (x, y) = (event.position.0 as f32, event.position.1 as f32);
@@ -2160,9 +2416,24 @@ impl PointerHandler for App {
                 Target::Lock(s) => (s.hits.as_slice(), s.output.clone()),
             };
             if matches!(event.kind, PointerEventKind::Press { .. }) {
-                active_output = Some(output);
+                active_output = Some(output.clone());
                 if matches!(target, Target::Bar(_)) {
                     clicked_bar = true;
+                }
+            }
+            if matches!(target, Target::Bar(_)) {
+                match &event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        hover_change = Some(Some(HoverState {
+                            output: output.clone(),
+                            x,
+                            y,
+                        }));
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        hover_change = Some(None);
+                    }
+                    _ => {}
                 }
             }
             let hit_action = |pick: &dyn Fn(&Hit) -> Option<&Action>| -> Option<Action> {
@@ -2203,6 +2474,9 @@ impl PointerHandler for App {
 
         if let Some(output) = active_output {
             self.active_output = Some(output);
+        }
+        if let Some(change) = hover_change {
+            self.set_hover(change);
         }
         // Clicking the bar dismisses an open popup first, unless the click is
         // itself an OpenPopup action (the clock toggles its calendar).

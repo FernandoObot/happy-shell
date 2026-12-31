@@ -235,7 +235,7 @@ fn run(config_path: Option<&Path>) -> Result<()> {
         .insert_source(timer, |_instant, _, app: &mut App| {
             app.on_tick();
             app.redraw_if_dirty();
-            TimeoutAction::ToDuration(Duration::from_secs(1))
+            TimeoutAction::ToDuration(app.tick_interval())
         })
         .map_err(|err| anyhow!("failed to insert timer: {err:?}"))?;
 

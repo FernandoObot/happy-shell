@@ -16,11 +16,16 @@ pub struct Poller {
 
 impl Poller {
     /// Poll due metrics into `sys`. Returns true when anything visible changed.
-    pub fn poll(&mut self, sys: &mut SysState, cfg: &Config) -> bool {
+    ///
+    /// In `live` mode (click on cpu / memory / temperature) those three
+    /// metrics are refreshed on every tick (the app shortens its timer to
+    /// 250 ms while live mode is active) and the slower backlight/battery
+    /// cadence is paused, so only cheap /proc and sysfs reads run.
+    pub fn poll(&mut self, sys: &mut SysState, cfg: &Config, live: bool) -> bool {
         let mut changed = false;
 
-        // CPU usage (2 s window).
-        if self.cpu_cd == 0 {
+        // CPU usage: 2 s cadence normally, every tick in live mode.
+        if live || self.cpu_cd == 0 {
             if let Some(cur) = read_cpu_times() {
                 if let Some(prev) = self.prev_cpu {
                     let usage = cpu_usage(prev, cur);
@@ -31,61 +36,63 @@ impl Poller {
                 }
                 self.prev_cpu = Some(cur);
             }
-            self.cpu_cd = 2;
+            self.cpu_cd = if live { 0 } else { 2 };
         } else {
             self.cpu_cd -= 1;
         }
 
-        // Memory (5 s).
-        if self.mem_cd == 0 {
+        // Memory: 5 s cadence normally, every tick in live mode.
+        if live || self.mem_cd == 0 {
             let (used, total) = read_meminfo();
             if sys.mem_used != used || sys.mem_total != total {
                 sys.mem_used = used;
                 sys.mem_total = total;
                 changed = true;
             }
-            self.mem_cd = 5;
+            self.mem_cd = if live { 0 } else { 5 };
         } else {
             self.mem_cd -= 1;
         }
 
-        // Temperature (3 s).
-        if self.temp_cd == 0 {
+        // Temperature: 3 s cadence normally, every tick in live mode.
+        if live || self.temp_cd == 0 {
             let zone = cfg.widget("temperature").i_or("thermal-zone", 3).max(0) as u32;
             let temp = read_temp(zone);
             if sys.temp_c != temp {
                 sys.temp_c = temp;
                 changed = true;
             }
-            self.temp_cd = 3;
+            self.temp_cd = if live { 0 } else { 3 };
         } else {
             self.temp_cd -= 1;
         }
 
-        // Backlight (2 s).
-        if self.backlight_cd == 0 {
-            let device = cfg.widget("backlight").s_or("device", "intel_backlight");
-            let pct = read_backlight(&device);
-            if sys.backlight_percent != pct {
-                sys.backlight_percent = pct;
-                changed = true;
+        // Backlight (2 ticks) and battery (10 ticks) keep their slow cadence
+        // and are skipped while live mode runs.
+        if !live {
+            if self.backlight_cd == 0 {
+                let device = cfg.widget("backlight").s_or("device", "intel_backlight");
+                let pct = read_backlight(&device);
+                if sys.backlight_percent != pct {
+                    sys.backlight_percent = pct;
+                    changed = true;
+                }
+                self.backlight_cd = 2;
+            } else {
+                self.backlight_cd -= 1;
             }
-            self.backlight_cd = 2;
-        } else {
-            self.backlight_cd -= 1;
-        }
 
-        // Battery (10 s).
-        if self.battery_cd == 0 {
-            let device = cfg.widget("battery").s_or("device", "BAT0");
-            let battery = read_battery(&device);
-            if sys.battery != battery {
-                sys.battery = battery;
-                changed = true;
+            if self.battery_cd == 0 {
+                let device = cfg.widget("battery").s_or("device", "BAT0");
+                let battery = read_battery(&device);
+                if sys.battery != battery {
+                    sys.battery = battery;
+                    changed = true;
+                }
+                self.battery_cd = 10;
+            } else {
+                self.battery_cd -= 1;
             }
-            self.battery_cd = 10;
-        } else {
-            self.battery_cd -= 1;
         }
 
         changed
