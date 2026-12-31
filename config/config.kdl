@@ -66,14 +66,14 @@ modules {
         format "cpu {gauge} {usage}%"
         gauge 6
         interval 2
-        // Clic izquierdo (por defecto): activa/desactiva el monitor en vivo
-        // (cpu, ram y temp se actualizan 4 veces por segundo).
+        // Clic izquierdo (por defecto): actualiza cpu, ram y temp al instante
+        // (un solo refresco; luego sigue el ritmo normal).
         click-right "kitty -e btop"
     }
     memory {
         format "ram {gauge} {used:0.1f}G"
         gauge 6
-        // Clic izquierdo (por defecto): monitor en vivo.
+        // Clic izquierdo (por defecto): refresco inmediato.
         click-right "kitty -e btop"
     }
     temperature {
@@ -82,7 +82,7 @@ modules {
         format "temp {gauge} {temperatureC}°C"
         format-critical "temp {gauge} {temperatureC}°C"
         gauge 6
-        // Clic izquierdo (por defecto): monitor en vivo.
+        // Clic izquierdo (por defecto): refresco inmediato.
         click-right "kitty -e btop"
     }
     bluetooth {

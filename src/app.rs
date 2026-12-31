@@ -398,24 +398,10 @@ impl App {
             self.last_clock = text;
             self.dirty = true;
         }
-        if self.sys_poller.poll(
-            &mut self.widgets.sys,
-            &self.config,
-            self.widgets.live_monitor,
-        ) {
+        if self.sys_poller.poll(&mut self.widgets.sys, &self.config) {
             self.dirty = true;
         }
         self.maybe_sync_greeter_wallpaper();
-    }
-
-    /// Timer interval for the main event loop: 1 s normally, 250 ms while the
-    /// user is watching CPU/RAM/temperature in live mode (never while locked).
-    pub fn tick_interval(&self) -> std::time::Duration {
-        if self.widgets.live_monitor && self.lock.is_none() {
-            std::time::Duration::from_millis(250)
-        } else {
-            std::time::Duration::from_secs(1)
-        }
     }
 
     /// Keep the greeter's world-readable wallpaper snapshot in sync with
@@ -1351,14 +1337,10 @@ impl App {
                 run_detached(&cmd);
             }
             Action::DismissNotification(id) => services::notifications::close(id),
-            Action::ToggleLiveMonitor => {
-                self.widgets.live_monitor = !self.widgets.live_monitor;
-                if self.widgets.live_monitor {
-                    // Immediate sample on click; the main timer then switches
-                    // to 250 ms ticks on its next wake-up.
-                    self.sys_poller
-                        .poll(&mut self.widgets.sys, &self.config, true);
-                }
+            Action::RefreshSysMetrics => {
+                // One-shot refresh on click; normal 1 s cadence continues.
+                self.sys_poller
+                    .refresh_now(&mut self.widgets.sys, &self.config);
                 self.dirty = true;
             }
             Action::ToggleReading => {
@@ -1574,7 +1556,7 @@ impl App {
 
     /// Update/create/remove the tooltip for the current hover position.
     /// Reuses the existing surface while the pointer stays on the same widget
-    /// and the new text fits, so live-updating values do not recreate layers.
+    /// and the new text fits, so changing values do not recreate layers.
     fn refresh_tooltip(&mut self) {
         if self.lock.is_some() || self.popup.is_some() || self.hover.is_none() {
             self.hide_tooltip();
@@ -1607,7 +1589,8 @@ impl App {
             .and_then(|i| i.logical_size)
             .map(|(w, _)| w)
             .unwrap_or((bar_w as i32 + 2 * self.config.bar.margin_sides as i32).max(1));
-        let top = self.config.bar.margin_top as i32 + bar_h as i32 + 6;
+        // Small gap below the bar: closer than before, without touching it.
+        let top = self.config.bar.margin_top as i32 + bar_h as i32 + 3;
         let font_size = (self.config.bar.font_size as f32 - 1.0).max(10.0);
         let icon_size = if self.config.bar.font_size > 0.0 {
             self.config.bar.icon_size() * font_size / self.config.bar.font_size

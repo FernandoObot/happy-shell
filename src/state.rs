@@ -164,8 +164,6 @@ pub struct Widgets {
     pub notifications: Vec<NotifView>,
     /// Current reading mode (off / warm gamma / black & white).
     pub reading: ReadingMode,
-    /// Fast live polling of CPU / RAM / temperature (click those widgets).
-    pub live_monitor: bool,
 }
 
 impl Widgets {

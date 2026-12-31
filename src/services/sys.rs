@@ -15,84 +15,110 @@ pub struct Poller {
 }
 
 impl Poller {
-    /// Poll due metrics into `sys`. Returns true when anything visible changed.
-    ///
-    /// In `live` mode (click on cpu / memory / temperature) those three
-    /// metrics are refreshed on every tick (the app shortens its timer to
-    /// 250 ms while live mode is active) and the slower backlight/battery
-    /// cadence is paused, so only cheap /proc and sysfs reads run.
-    pub fn poll(&mut self, sys: &mut SysState, cfg: &Config, live: bool) -> bool {
+    fn sample_cpu(&mut self, sys: &mut SysState) -> bool {
+        let Some(cur) = read_cpu_times() else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(prev) = self.prev_cpu {
+            let usage = cpu_usage(prev, cur);
+            if sys.cpu_usage != usage {
+                sys.cpu_usage = usage;
+                changed = true;
+            }
+        }
+        self.prev_cpu = Some(cur);
+        changed
+    }
+
+    fn sample_mem(&mut self, sys: &mut SysState) -> bool {
+        let (used, total) = read_meminfo();
+        if sys.mem_used != used || sys.mem_total != total {
+            sys.mem_used = used;
+            sys.mem_total = total;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sample_temp(&mut self, sys: &mut SysState, cfg: &Config) -> bool {
+        let zone = cfg.widget("temperature").i_or("thermal-zone", 3).max(0) as u32;
+        let temp = read_temp(zone);
+        if sys.temp_c != temp {
+            sys.temp_c = temp;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Force an immediate refresh of CPU, memory and temperature (bar click)
+    /// and restart their normal countdowns (2 s / 5 s / 3 s).
+    pub fn refresh_now(&mut self, sys: &mut SysState, cfg: &Config) -> bool {
+        let mut changed = false;
+        changed |= self.sample_cpu(sys);
+        self.cpu_cd = 2;
+        changed |= self.sample_mem(sys);
+        self.mem_cd = 5;
+        changed |= self.sample_temp(sys, cfg);
+        self.temp_cd = 3;
+        changed
+    }
+
+    /// Poll due metrics into `sys` (1 tick = 1 s). Returns true when anything
+    /// visible changed.
+    pub fn poll(&mut self, sys: &mut SysState, cfg: &Config) -> bool {
         let mut changed = false;
 
-        // CPU usage: 2 s cadence normally, every tick in live mode.
-        if live || self.cpu_cd == 0 {
-            if let Some(cur) = read_cpu_times() {
-                if let Some(prev) = self.prev_cpu {
-                    let usage = cpu_usage(prev, cur);
-                    if sys.cpu_usage != usage {
-                        sys.cpu_usage = usage;
-                        changed = true;
-                    }
-                }
-                self.prev_cpu = Some(cur);
-            }
-            self.cpu_cd = if live { 0 } else { 2 };
+        // CPU usage (2 s window).
+        if self.cpu_cd == 0 {
+            changed |= self.sample_cpu(sys);
+            self.cpu_cd = 2;
         } else {
             self.cpu_cd -= 1;
         }
 
-        // Memory: 5 s cadence normally, every tick in live mode.
-        if live || self.mem_cd == 0 {
-            let (used, total) = read_meminfo();
-            if sys.mem_used != used || sys.mem_total != total {
-                sys.mem_used = used;
-                sys.mem_total = total;
-                changed = true;
-            }
-            self.mem_cd = if live { 0 } else { 5 };
+        // Memory (5 s).
+        if self.mem_cd == 0 {
+            changed |= self.sample_mem(sys);
+            self.mem_cd = 5;
         } else {
             self.mem_cd -= 1;
         }
 
-        // Temperature: 3 s cadence normally, every tick in live mode.
-        if live || self.temp_cd == 0 {
-            let zone = cfg.widget("temperature").i_or("thermal-zone", 3).max(0) as u32;
-            let temp = read_temp(zone);
-            if sys.temp_c != temp {
-                sys.temp_c = temp;
-                changed = true;
-            }
-            self.temp_cd = if live { 0 } else { 3 };
+        // Temperature (3 s).
+        if self.temp_cd == 0 {
+            changed |= self.sample_temp(sys, cfg);
+            self.temp_cd = 3;
         } else {
             self.temp_cd -= 1;
         }
 
-        // Backlight (2 ticks) and battery (10 ticks) keep their slow cadence
-        // and are skipped while live mode runs.
-        if !live {
-            if self.backlight_cd == 0 {
-                let device = cfg.widget("backlight").s_or("device", "intel_backlight");
-                let pct = read_backlight(&device);
-                if sys.backlight_percent != pct {
-                    sys.backlight_percent = pct;
-                    changed = true;
-                }
-                self.backlight_cd = 2;
-            } else {
-                self.backlight_cd -= 1;
+        // Backlight (2 s).
+        if self.backlight_cd == 0 {
+            let device = cfg.widget("backlight").s_or("device", "intel_backlight");
+            let pct = read_backlight(&device);
+            if sys.backlight_percent != pct {
+                sys.backlight_percent = pct;
+                changed = true;
             }
+            self.backlight_cd = 2;
+        } else {
+            self.backlight_cd -= 1;
+        }
 
-            if self.battery_cd == 0 {
-                let device = cfg.widget("battery").s_or("device", "BAT0");
-                let battery = read_battery(&device);
-                if sys.battery != battery {
-                    sys.battery = battery;
-                    changed = true;
-                }
-                self.battery_cd = 10;
-            } else {
-                self.battery_cd -= 1;
+        // Battery (10 s).
+        if self.battery_cd == 0 {
+            let device = cfg.widget("battery").s_or("device", "BAT0");
+            let battery = read_battery(&device);
+            if sys.battery != battery {
+                sys.battery = battery;
+                changed = true;
             }
+            self.battery_cd = 10;
+        } else {
+            self.battery_cd -= 1;
         }
 
         changed
@@ -228,6 +254,20 @@ mod tests {
         assert_eq!(cpu_usage((100, 50), (100, 50)), 0);
         assert_eq!(cpu_usage((100, 50), (200, 150)), 0);
         assert_eq!(cpu_usage((0, 0), (100, 0)), 100);
+    }
+
+    #[test]
+    fn refresh_now_restarts_normal_cooldowns() {
+        let cfg = Config::default();
+        let mut p = Poller::default();
+        let mut sys = SysState::default();
+        let _ = p.refresh_now(&mut sys, &cfg);
+        assert_eq!((p.cpu_cd, p.mem_cd, p.temp_cd), (2, 5, 3));
+        let _ = p.poll(&mut sys, &cfg);
+        assert_eq!((p.cpu_cd, p.mem_cd, p.temp_cd), (1, 4, 2));
+        // Clicking again refreshes immediately and restarts the cadence.
+        let _ = p.refresh_now(&mut sys, &cfg);
+        assert_eq!((p.cpu_cd, p.mem_cd, p.temp_cd), (2, 5, 3));
     }
 
     #[test]

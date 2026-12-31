@@ -20,8 +20,8 @@ acento.
   `launcher` · `cpu` · `memory` · `temperature` · `tray` (SNI) · `bluetooth` · `clock` ·
   `network` · `mpris` + controles multimedia · `reading` · `microphone` · `volume` ·
   `backlight` · `battery` · `power`. Los `workspaces` de niri existen como módulo opcional.
-  **Clic izquierdo** en `cpu`, `memory` o `temperature` alterna el **monitor en vivo**
-  (esas métricas se refrescan cada 250 ms para ver subidas y bajadas; el resto sigue igual).
+  **Clic izquierdo** en `cpu`, `memory` o `temperature` fuerza un **refresco inmediato**
+  de esas métricas (un solo refresco; después todo sigue con su cadencia normal de 1 s).
   Al pasar el cursor sobre cualquier widget aparece un **tooltip** con su valor (brillo %,
   volumen %, batería, temperatura, red…). El scroll de volumen tiene **tope en 200 %**.
 - **Launcher** — cuadrícula de 5 columnas de iconos de aplicaciones con buscador, centrada
@@ -368,7 +368,7 @@ greeter {
 | Módulo | Descripción |
 |---|---|
 | `launcher` | botón `󰍉` que abre el launcher (`terminal` para apps de terminal) |
-| `cpu`, `memory`, `temperature` | métricas de `/proc` y `/sys` con gauge de bloques (`gauge N`, 0 lo oculta); clic izquierdo: monitor en vivo (250 ms); clic derecho: `btop` |
+| `cpu`, `memory`, `temperature` | métricas de `/proc` y `/sys` con gauge de bloques (`gauge N`, 0 lo oculta); clic izquierdo: refresco inmediato; clic derecho: `btop` |
 | `tray` | bandeja StatusNotifierItem (`icon-size`, `spacing`) |
 | `bluetooth` | estado y toggle integrado; clic derecho: blueman |
 | `clock` | reloj `strftime`; clic abre el calendario |
@@ -388,14 +388,15 @@ Placeholders en formatos: `{gauge}`, `{usage}`, `{used}`, `{total}`, `{percentag
 
 Acciones por widget: `click`, `click-right`, `scroll-up`, `scroll-down`.
 Una cadena vacía (`click ""`) desactiva la acción por defecto. El clic izquierdo por
-defecto de `cpu`/`memory`/`temperature` activa el monitor en vivo; el scroll hacia arriba
-de `volume` usa `wpctl set-volume -l 2.0 …` para no pasar del 200 %.
+defecto de `cpu`/`memory`/`temperature` hace un refresco inmediato puntual (no cambia el
+ritmo normal de actualización); el scroll hacia arriba de `volume` usa
+`wpctl set-volume -l 2.0 …` para no pasar del 200 %.
 
 **Tooltips**: al posar el cursor sobre un widget de la barra se muestra debajo una pequeña
 etiqueta con su información (p. ej. `Brillo: 73%`, `Volumen: 130%`, `RAM: 2.0 GB / 8.0 GB
 (25 %)`, `Batería: 87 % · cargando`, `Wi-Fi: Casa`). Se actualizan solos si el valor cambia
-mientras el cursor sigue encima (monitor en vivo, scroll de volumen, etc.) y desaparecen al
-salir de la barra o abrir un popup.
+mientras el cursor sigue encima (scroll de volumen, refresco de métricas, etc.) y
+desaparecen al salir de la barra o abrir un popup.
 
 ## Comandos y atajos
 
@@ -507,7 +508,7 @@ Archivos del greeter: `setup-greeter.sh` y las plantillas `greeter/niri.kdl.in`,
 - [x] **Selector de escritorios** — botón/`Tab` en el greeter para cambiar entre Niri y
   GNOME (o cualquier sesión `.desktop` instalada), con entorno de sesión tipo GDM y sin
   conflictos con happy-shell/skwd en GNOME.
-- [x] **Barra interactiva** — monitor en vivo de CPU/RAM/temperatura con clic izquierdo,
+- [x] **Barra interactiva** — refresco inmediato de CPU/RAM/temperatura con clic izquierdo,
   tooltips al pasar el cursor y tope de volumen al 200 %.
 - [ ] **Ideas futuras** — más popups (volumen, red, bluetooth).
 

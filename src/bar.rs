@@ -103,8 +103,8 @@ pub enum Action {
     LockPowerCommand(String),
     /// Cycle to the next desktop session in the greeter.
     SessionCycle,
-    /// Toggle fast live polling of CPU / memory / temperature.
-    ToggleLiveMonitor,
+    /// Force an immediate refresh of CPU / memory / temperature.
+    RefreshSysMetrics,
     /// Toggle the warm reading / night-light mode.
     ToggleReading,
     /// Scroll the launcher grid by N rows.
@@ -593,8 +593,8 @@ fn widget_actions(ctx: &Ctx, name: &str) -> HitActions {
                 "power" => Some(Action::OpenPopup(PopupRequest::Power)),
                 "launcher" => Some(Action::OpenPopup(PopupRequest::Launcher)),
                 "reading" => Some(Action::ToggleReading),
-                // Click on the system stats starts/stops live monitoring.
-                "cpu" | "memory" | "temperature" => Some(Action::ToggleLiveMonitor),
+                // Click on the system stats refreshes them immediately (one-shot).
+                "cpu" | "memory" | "temperature" => Some(Action::RefreshSysMetrics),
                 "volume" | "pulseaudio" => cmd("wpctl set-mute @DEFAULT_SINK@ toggle"),
                 "microphone" | "pulseaudio#microphone" => {
                     cmd("wpctl set-mute @DEFAULT_SOURCE@ toggle")
@@ -718,13 +718,8 @@ fn widget_content(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
 /// Hover tooltip text for a widget (empty widgets return None).
 fn widget_tooltip(ctx: &Ctx, name: &str) -> Option<String> {
     let w = ctx.widgets;
-    let live = if w.live_monitor {
-        " · monitor en vivo (clic para detener)"
-    } else {
-        ""
-    };
     let text = match name {
-        "cpu" => format!("CPU: {}%{live}", w.sys.cpu_usage),
+        "cpu" => format!("CPU: {}%", w.sys.cpu_usage),
         "memory" => {
             let used = w.sys.mem_used as f64 / 1_073_741_824.0;
             let total = w.sys.mem_total as f64 / 1_073_741_824.0;
@@ -733,9 +728,9 @@ fn widget_tooltip(ctx: &Ctx, name: &str) -> Option<String> {
             } else {
                 0.0
             };
-            format!("RAM: {used:.1} GB / {total:.1} GB ({pct:.0}%){live}")
+            format!("RAM: {used:.1} GB / {total:.1} GB ({pct:.0}%)")
         }
-        "temperature" => format!("Temperatura: {} °C{live}", w.sys.temp_c?),
+        "temperature" => format!("Temperatura: {} °C", w.sys.temp_c?),
         "backlight" => format!("Brillo: {}%", w.sys.backlight_percent?),
         "volume" | "pulseaudio" => {
             let v = w.audio.sink_volume;
@@ -1601,7 +1596,7 @@ mod tests {
         assert!(widget_content(&ctx, "bluetooth").is_none());
     }
     #[test]
-    fn default_actions_toggle_live_monitor_and_cap_volume() {
+    fn default_actions_refresh_metrics_and_cap_volume() {
         let cfg = Config::default();
         let widgets = Widgets::default();
         let ctx = Ctx {
@@ -1613,8 +1608,8 @@ mod tests {
         for name in ["cpu", "memory", "temperature"] {
             let actions = widget_actions(&ctx, name);
             assert!(
-                matches!(actions.click, Some(Action::ToggleLiveMonitor)),
-                "{name} click should toggle live monitor"
+                matches!(actions.click, Some(Action::RefreshSysMetrics)),
+                "{name} click should refresh the metrics immediately"
             );
         }
         let volume = widget_actions(&ctx, "volume");
@@ -1737,20 +1732,18 @@ mod tests {
             );
         }
 
-        // Live mode is reflected in the metric tooltips.
-        w.live_monitor = true;
+        // The click refresh is one-shot: no persistent suffix in tooltips.
         let ctx = Ctx {
             cfg: &cfg,
             widgets: &w,
             workspaces: &[],
             clock: "12:00",
         };
-        let cpu = widget_tooltip(&ctx, "cpu").unwrap();
-        assert!(cpu.contains("CPU: 42%"));
-        assert!(cpu.contains("monitor en vivo"));
-        let temp = widget_tooltip(&ctx, "temperature").unwrap();
-        assert!(temp.contains("monitor en vivo"));
-        // Non-metric widgets do not get the live suffix.
+        assert_eq!(widget_tooltip(&ctx, "cpu").as_deref(), Some("CPU: 42%"));
+        assert_eq!(
+            widget_tooltip(&ctx, "temperature").as_deref(),
+            Some("Temperatura: 37 °C")
+        );
         assert_eq!(
             widget_tooltip(&ctx, "backlight").as_deref(),
             Some("Brillo: 73%")
