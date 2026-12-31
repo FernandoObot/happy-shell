@@ -67,8 +67,9 @@ acento.
   nm-applet, Discord, Steam…), el clic abre ese menú en un popup propio: etiquetas, iconos,
   separadores, elementos deshabilitados, checks (activar/desactivar) y submenús navegables
   (con fila «atrás»). Si no tiene menú, se usan `Activate` / `ContextMenu` del protocolo SNI.
-- **Control por IPC** — `happy-shell launcher|power|calendar|reading|close` para atajos del
-  compositor, y notificaciones, volumen, red, bluetooth y MPRIS sin scripts externos.
+- **Control por IPC** — `happy-shell launcher|power|calendar|reading|lock|brightness-up|brightness-down|close`
+  para atajos del compositor, y notificaciones, volumen, red, bluetooth y MPRIS sin scripts
+  externos.
 - **Ligero** — sin GPU para la barra, sin daemons extra, ~25 MB en total con los helpers.
 - **Configurable** — un `config.kdl` con paleta derivada de **un solo acento**, tipografía,
   tamaños, colores, módulos, formatos, iconos y acciones por widget.
@@ -94,7 +95,9 @@ sudo apt install build-essential pkg-config libxkbcommon-dev
   - **Terminess Nerd Font Mono** (OFL) para el texto pixel.
   - **JetBrainsMono Nerd Font** para los iconos.
 
-  Copia los `.ttf` en `~/.local/share/fonts/` y ejecuta `fc-cache -f`.
+  Copia los `.ttf` en `~/.local/share/fonts/` y ejecuta `fc-cache -f` (paquete
+  `fontconfig`). El instalador del greeter las copia también a
+  `/usr/local/share/fonts/happy-shell`.
 
 ### Herramientas opcionales
 
@@ -104,7 +107,8 @@ datos o su acción no hace nada.
 | Herramienta | Uso | Paquete Debian/Ubuntu |
 |---|---|---|
 | `pactl` | volumen y micrófono | `pulseaudio-utils` |
-| `wpctl` | acciones de volumen/mute | `wireplumber` |
+| `wpctl` | acciones de volumen/mute y tope del 200 % | `wireplumber` |
+| `brightnessctl` | brillo: scroll en `backlight` y teclas `brightness-up/down` con OSD | `brightnessctl` |
 | `playerctl` | MPRIS y botones multimedia | `playerctl` |
 | `nmcli` | estado de red | `network-manager` |
 | `bluetoothctl` | estado y encendido de bluetooth | `bluez` |
@@ -195,10 +199,14 @@ Notas:
 
 Sustituye a GDM por una sesión mínima de niri cuyo único cliente es
 `happy-shell greeter`: misma pantalla de login (wallpaper, avatar, reloj, energía,
-contraseña), autenticación delegada en `greetd` y arranque de tu sesión `niri-session`.
+contraseña), autenticación delegada en `greetd` y arranque de tu sesión (por defecto
+`niri-session`, o la que elijas con el selector).
 
-Requisitos: `greetd` instalado (`sudo apt install greetd`, en Debian/Ubuntu ya crea la
+Requisitos: `greetd` instalado (`sudo apt install greetd`; en Debian/Ubuntu ya crea la
 cuenta `_greetd`) y el binario compilado (`./install.sh` o `cargo build --release`).
+**Aviso**: al instalar `greetd` en Debian/Ubuntu el paquete puede seleccionarlo ya como
+display manager y desactivar GDM; ejecuta `sudo ./setup-greeter.sh` antes de reiniciar
+para dejar configurado el greeter de happy-shell.
 
 ```sh
 cargo build --release          # o ./install.sh
@@ -213,13 +221,18 @@ reiniciar):
    `~/.local/bin`).
 2. Añade la cuenta greeter (`_greetd`) a los grupos `video`, `render` e `input` para que
    niri pueda usar GPU y entrada.
-3. Crea `/var/lib/happy-shell` (0711 root:root, solo atravesable) y
+3. Copia las fuentes **Terminess Nerd Font Mono** y **JetBrainsMono Nerd Font**
+   (regular/bold) de `~/.local/share/fonts` a `/usr/local/share/fonts/happy-shell` y
+   ejecuta `fc-cache`; el greeter corre como `_greetd` y no puede leer tu home. Liga
+   `skwd-walld.service` solo a `niri.service` (con drop-in `PartOf=niri.service`) para que
+   el fondo de skwd no se inicie en GNOME.
+4. Crea `/var/lib/happy-shell` (0711 root:root, solo atravesable) y
    `/var/lib/happy-shell/greeter` (del usuario, grupo del greeter, setgid) y copia ahí
    tu wallpaper actual. **Tu sesión mantiene ese snapshot al día** cuando skwd-wall cambia
    el fondo (solo si el directorio existe; sin coste si no usas greeter) y el greeter lee de
    ahí porque tu `/home` es privado. Si el fondo es un vídeo, el snapshot lo marca como tal y
    el greeter usa el color sólido grafito.
-4. Genera:
+5. Genera:
    - `/etc/greetd/niri.kdl`: sesión niri mínima (sin hotkey overlay, animaciones off,
      fondo `#1b1b1f`) que lanza `happy-shell greeter` y sale con
      `niri msg action quit --skip-confirmation` al terminar el login.
@@ -231,7 +244,7 @@ reiniciar):
      `config.toml.happy-shell.bak`).
    - `/etc/polkit-1/rules.d/50-happy-shell-greeter.rules`: permite a la cuenta del greeter
      usar Suspender / Reiniciar / Apagar desde el menú de energía.
-5. Activa `greetd.service`, desactiva `gdm.service` y actualiza
+6. Activa `greetd.service`, desactiva `gdm.service` y actualiza
    `/etc/X11/default-display-manager`.
 
 Opciones útiles:
@@ -252,7 +265,8 @@ Configuración del bloque `greeter`:
 greeter {
     // Cuenta que muestra el greeter; vacío = primer usuario regular de /etc/passwd.
     // user "fernando"
-    // Comando que greetd ejecuta tras autenticar (array cmd de start_session).
+    // Sesión inicial por defecto: id ("niri", "gnome"), comando ("niri-session")
+    // o ruta. El greeter muestra las sesiones instaladas y recuerda la última elegida.
     session "niri-session"
 }
 ```
@@ -477,10 +491,10 @@ src/
 ├── wallpaper.rs       # fondo skwd-wall por monitor + snapshot legible por el greeter
 ├── pam.rs             # autenticación PAM vía dlopen(libpam.so.0) sin cabeceras
 ├── bar.rs             # layout de la barra, widgets, gauges, separadores y zonas clicables
-├── popup.rs           # launcher (cuadrícula), calendario, menú de energía y toasts
+├── popup.rs           # launcher, calendario, energía, toasts, menú de bandeja y OSD inferior
 ├── launcher.rs        # parseo de .desktop, filtrado y lanzamiento de apps
 ├── icons.rs           # iconos del tema: PNG, SVG (rsvg-convert), rutas absolutas
-├── ipc.rs             # socket de control (happy-shell launcher|power|calendar|reading|close)
+├── ipc.rs             # socket de control (happy-shell launcher|power|calendar|reading|lock|brightness-up|brightness-down|close)
 ├── render.rs          # renderer CPU (tiny-skia) + texto cacheado (cosmic-text) → ARGB
 ├── niri.rs            # cliente IPC de niri (workspaces y output enfocado)
 ├── config.rs          # parseo KDL y paleta grafito derivada del acento
@@ -497,7 +511,8 @@ src/
 ```
 
 Dependencias principales: `smithay-client-toolkit`, `calloop`, `tiny-skia`, `cosmic-text`,
-`kdl`, `niri-ipc`, `zbus`, `serde`/`serde_json`, `chrono`, `anyhow`, `zune-jpeg`.
+`kdl`, `niri-ipc`, `zbus`, `serde`/`serde_json`, `chrono`, `anyhow`, `zune-jpeg`,
+`libloading` (PAM) y `libc`.
 
 Archivos del greeter: `setup-greeter.sh` y las plantillas `greeter/niri.kdl.in`,
 `greeter/config.toml.in` y `greeter/polkit.rules.in`.
@@ -520,7 +535,7 @@ Archivos del greeter: `setup-greeter.sh` y las plantillas `greeter/niri.kdl.in`,
   conflictos con happy-shell/skwd en GNOME.
 - [x] **Barra interactiva** — refresco inmediato de CPU/RAM/temperatura con clic izquierdo,
   tooltips al pasar el cursor, tope de volumen al 200 % y OSD inferior de volumen/brillo
-  con color ámbar por encima del 100 %.
+  (ámbar por encima del 100 % en volumen y del 60 % en brillo).
 - [ ] **Ideas futuras** — más popups (volumen, red, bluetooth).
 
 ## Créditos

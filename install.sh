@@ -125,8 +125,8 @@ case ":$PATH:" in
 esac
 
 say "Herramientas opcionales detectadas:"
-for tool in pactl nmcli bluetoothctl wpctl playerctl rsvg-convert kitty; do
-    if command -v "$tool" >/dev/null 2>&1; then
+for tool in pactl nmcli bluetoothctl wpctl playerctl brightnessctl rsvg-convert kitty btop fc-cache greetd; do
+    if command -v "$tool" >/dev/null 2>&1 || [ -x "/usr/sbin/$tool" ] || [ -x "/sbin/$tool" ]; then
         printf '    %-14s sí\n' "$tool"
     else
         printf '    %-14s no\n' "$tool"
@@ -144,6 +144,10 @@ Para usarlo como shell en niri, añade a ~/.config/niri/config.kdl:
     Mod+M hotkey-overlay-title="Energía: happy-shell" { spawn "happy-shell" "power"; }
     Super+L hotkey-overlay-title="Bloqueo de pantalla: happy-shell" { spawn "happy-shell" "lock"; }
 
+    // Brillo con OSD propio (requiere brightnessctl)
+    XF86MonBrightnessUp allow-when-locked=true { spawn "happy-shell" "brightness-up"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn "happy-shell" "brightness-down"; }
+
     // Modo blanco y negro del botón de modo lectura:
     layer-rule {
         match namespace="^happy-shell-mono\$"
@@ -158,6 +162,8 @@ Para usarlo como shell en niri, añade a ~/.config/niri/config.kdl:
 Notas:
   - Para usar happy-shell como greeter de greetd (sustituir GDM):
       sudo ./setup-greeter.sh
+  - Brillo: el scroll sobre el icono de brillo y las teclas XF86MonBrightness*
+    usan brightnessctl (sudo apt install brightnessctl).
   - Si aún tienes waybar, quita su spawn-at-startup.
   - Para que las notificaciones las dibuje happy-shell, detén mako (o quítalo del arranque).
   - Fuentes recomendadas: Terminess Nerd Font Mono (texto) y JetBrainsMono Nerd Font (iconos).

@@ -4,7 +4,7 @@
 #
 # Uso: sudo ./setup-greeter.sh [--user USUARIO] [--vt N]
 #      sudo ./setup-greeter.sh --disable     (vuelve a GDM)
-#      ./setup-greeter.sh --status           (solo muestra el estado)
+#      sudo ./setup-greeter.sh --status      (solo muestra el estado)
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
