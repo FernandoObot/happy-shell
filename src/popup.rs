@@ -1076,8 +1076,11 @@ pub enum OsdKind {
     Brightness,
 }
 
-/// Silver/amber colour used for over-amplified volume (> 100 %).
+/// Amber colour used for over-amplified volume (> 100 %) and high
+/// brightness (> 60 %, where it can be harsh/damaging).
 const OVER_VOLUME: Rgba = Rgba::rgb(0xff, 0x9f, 0x43);
+/// Brightness above this percentage is drawn in amber as a warning.
+pub const BRIGHTNESS_WARN: u8 = 60;
 
 const OSD_VOL_ICONS: [&str; 3] = ["󰕿", "󰖀", "󰕾"];
 const OSD_BL_ICONS: [&str; 7] = ["󰃚", "󰃛", "󰃜", "󰃝", "󰃞", "󰃟", "󰃠"];
@@ -1100,7 +1103,9 @@ pub fn draw_osd(
     let (px, py) = (2.0f32, 2.0f32);
     let (pw, ph) = (wf - 4.0, hf - 4.0);
     renderer.fill_round_rect(px, py, pw, ph, 18.0, pal.bg);
-    let over = kind == OsdKind::Volume && !muted && value > 100;
+    let over_volume = kind == OsdKind::Volume && !muted && value > 100;
+    let over_brightness = kind == OsdKind::Brightness && value > BRIGHTNESS_WARN;
+    let over = over_volume || over_brightness;
     let border_col = if over {
         pal.border.lerp(OVER_VOLUME, 0.5)
     } else {
@@ -1120,7 +1125,11 @@ pub fn draw_osd(
         bubble,
         bubble / 2.0,
         1.0,
-        pal.border.with_alpha(160),
+        if over {
+            OVER_VOLUME.with_alpha(160)
+        } else {
+            pal.border.with_alpha(160)
+        },
     );
     let (icon, icon_col) = match kind {
         OsdKind::Volume => {
@@ -1136,19 +1145,22 @@ pub fn draw_osd(
         }
         OsdKind::Brightness => {
             let idx = ((value as usize * OSD_BL_ICONS.len()) / 100).min(OSD_BL_ICONS.len() - 1);
-            (OSD_BL_ICONS[idx], pal.fg)
+            (
+                OSD_BL_ICONS[idx],
+                if over_brightness { OVER_VOLUME } else { pal.fg },
+            )
         }
     };
     let icon_size = 26.0f32;
-    let iw = renderer.measure_rich(icon, icon_size, icon_size, Weight::NORMAL);
-    renderer.draw_rich(
-        bx + (bubble - iw) / 2.0,
-        py + ph / 2.0,
+    // Center by the glyph's actual ink bounds, not font metrics: sun/gear
+    // icons otherwise sit a few pixels right/up from the bubble centre.
+    renderer.draw_icon_centered(
         icon,
-        icon_size,
         icon_size,
         Weight::NORMAL,
         icon_col,
+        bx + bubble / 2.0,
+        by + bubble / 2.0,
     );
 
     // Text area on the right: label, value, progress bar.
@@ -1235,11 +1247,27 @@ pub fn draw_osd(
             );
         }
         OsdKind::Brightness => {
+            // 0–100 % scale; up to 60 % safe (accent), above that amber.
             let frac = (value as f32 / 100.0).clamp(0.0, 1.0);
-            let fw = bw * frac;
-            if fw > 0.0 {
-                renderer.fill_round_rect(x0, bar_y, fw, bar_h, bar_r(fw), pal.accent);
+            let safe = bw * (BRIGHTNESS_WARN as f32 / 100.0);
+            let safe_w = (bw * frac).min(safe);
+            if safe_w > 0.0 {
+                renderer.fill_round_rect(x0, bar_y, safe_w, bar_h, bar_r(safe_w), pal.accent);
             }
+            if value > BRIGHTNESS_WARN {
+                let ow = (bw * frac - safe).max(0.0);
+                if ow > 0.0 {
+                    renderer.fill_round_rect(x0 + safe, bar_y, ow, bar_h, bar_r(ow), OVER_VOLUME);
+                }
+            }
+            // 60 % threshold tick.
+            renderer.fill_rect(
+                x0 + safe - 1.0,
+                bar_y - 3.0,
+                2.0,
+                bar_h + 6.0,
+                pal.fg.with_alpha(90),
+            );
         }
     }
 }
@@ -1552,5 +1580,74 @@ mod tests {
         draw_osd(&mut r, &cfg, OsdKind::Brightness, 100, false, w, h);
         r.resize(w, h);
         draw_osd(&mut r, &cfg, OsdKind::Brightness, 0, false, w, h);
+    }
+    #[test]
+    fn osd_brightness_warns_in_amber_above_60_and_icon_is_centered() {
+        let cfg = Config::default();
+        let mut r = Renderer::new(&cfg.bar.font, &cfg.bar.icon_font);
+        let (w, h) = (OSD_W, OSD_H);
+        let pixels = |r: &Renderer| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            r.copy_to_argb(&mut buf);
+            buf
+        };
+        let rgb = |buf: &[u8], x: u32, y: u32| -> (u8, u8, u8) {
+            let i = ((y * w + x) * 4) as usize;
+            (buf[i + 2], buf[i + 1], buf[i])
+        };
+        // Bar geometry: x0=80, bw=260; 60% threshold at x=236.
+        // 50% is entirely accent.
+        r.resize(w, h);
+        draw_osd(&mut r, &cfg, OsdKind::Brightness, 50, false, w, h);
+        let buf = pixels(&r);
+        let c = rgb(&buf, 100, 52);
+        let acc = cfg.palette.accent;
+        assert!((c.0 as i32 - acc.r as i32).abs() <= 2 && (c.1 as i32 - acc.g as i32).abs() <= 2);
+        // 60% (not above threshold) still has no amber segment.
+        r.resize(w, h);
+        draw_osd(&mut r, &cfg, OsdKind::Brightness, 60, false, w, h);
+        let buf = pixels(&r);
+        let c = rgb(&buf, 260, 52);
+        assert!(
+            !(c.0 > 220 && c.1 < 190 && c.2 < 110),
+            "unexpected amber at 60%: {c:?}"
+        );
+        // 80%: 60-80% segment is amber, 0-60% stays accent.
+        r.resize(w, h);
+        draw_osd(&mut r, &cfg, OsdKind::Brightness, 80, false, w, h);
+        let buf = pixels(&r);
+        let c = rgb(&buf, 260, 52);
+        assert!(
+            c.0 > 240 && (120..=190).contains(&c.1) && c.2 < 100,
+            "amber expected: {c:?}"
+        );
+        let c = rgb(&buf, 100, 52);
+        assert!((c.0 as i32 - acc.r as i32).abs() <= 2 && (c.1 as i32 - acc.g as i32).abs() <= 2);
+
+        // Icon ink center matches the bubble center (41, 40) within 1 px.
+        // Use 50% so the icon is drawn in the normal light foreground colour.
+        r.resize(w, h);
+        draw_osd(&mut r, &cfg, OsdKind::Brightness, 50, false, w, h);
+        let buf = pixels(&r);
+        let mut minx = u32::MAX;
+        let mut maxx = 0u32;
+        let mut miny = u32::MAX;
+        let mut maxy = 0u32;
+        for y in 15..65u32 {
+            for x in 16..66u32 {
+                let (rr, gg, bb) = rgb(&buf, x, y);
+                if rr > 140 && gg > 140 && bb > 140 && rr.abs_diff(gg) < 40 {
+                    minx = minx.min(x);
+                    maxx = maxx.max(x);
+                    miny = miny.min(y);
+                    maxy = maxy.max(y);
+                }
+            }
+        }
+        assert!(minx != u32::MAX, "no icon ink found");
+        let cx = (minx + maxx + 1) as f32 / 2.0;
+        let cy = (miny + maxy + 1) as f32 / 2.0;
+        assert!((cx - 41.0).abs() <= 1.0, "icon x center {cx} vs 41");
+        assert!((cy - 40.0).abs() <= 1.0, "icon y center {cy} vs 40");
     }
 }

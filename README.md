@@ -27,7 +27,8 @@ acento.
   Al cambiar volumen o brillo (scroll en la barra o teclas de niri) aparece abajo en el
   centro un **OSD** estilo GNOME con nuestro diseño: icono, porcentaje y barra; en volumen,
   la barra usa escala 0–200 % con marca en el 100 % y todo lo que pasa de 100 % se pinta en
-  ámbar (icono, porcentaje, borde y tramo de barra).
+  ámbar (icono, porcentaje, borde y tramo de barra). En brillo, la escala es 0–100 % con
+  marca en el 60 %: por encima de 60 % también pasa a ámbar como aviso.
 - **Launcher** — cuadrícula de 5 columnas de iconos de aplicaciones con buscador, centrada
   en la pantalla. Filtra al escribir, se navega con flechas o rueda del ratón y se lanza con
   `Enter` o clic. Carga los iconos del tema (PNG o SVG con `rsvg-convert`).
@@ -385,7 +386,7 @@ greeter {
 | `reading` | botón de modo lectura en 3 estados (apagado → luz cálida → blanco y negro) |
 | `microphone` | mute del micrófono; clic para alternar |
 | `volume` | volumen del sink, mute y scroll ±5 % con tope 200 % (`wpctl -l 2.0`); OSD inferior (ámbar por encima del 100 %); clic: mute, clic derecho: pavucontrol |
-| `backlight`, `battery` | brillo y batería desde `/sys`; scroll en `backlight`: ±10 % con OSD (`brightnessctl`); tooltip con porcentaje/estado |
+| `backlight`, `battery` | brillo y batería desde `/sys`; scroll en `backlight`: ±10 % con OSD (`brightnessctl`, ámbar por encima del 60 %); tooltip con porcentaje/estado |
 | `power` | menú de energía nativo (`shutdown`, `reboot`, `suspend`, `logout` configurables) |
 | `workspaces` (opcional) | workspaces de niri por output; si no está en ninguna sección no se abre su IPC |
 

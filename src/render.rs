@@ -54,6 +54,56 @@ pub fn split_icon_segments(text: &str) -> Vec<(&str, bool)> {
 ///
 /// Shaped text buffers are cached by (text, weight, size) so that a redraw only
 /// re-shapes the widgets whose text actually changed.
+/// Rasterize a shaped cosmic-text buffer into `pixmap` at integer offset
+/// (`ox`, `oy`), using premultiplied source-over blending and `color` alpha.
+fn draw_buffer_to_pixmap(
+    pixmap: &mut Pixmap,
+    font_system: &mut FontSystem,
+    swash: &mut SwashCache,
+    buffer: &mut Buffer,
+    ox: i32,
+    oy: i32,
+    color: Rgba,
+) {
+    let text_color = cosmic_text::Color::rgba(color.r, color.g, color.b, 255);
+    let global_alpha = color.a as u32;
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let data = pixmap.data_mut();
+    buffer.draw(
+        font_system,
+        swash,
+        text_color,
+        |gx, gy, _gw, _gh, px_color| {
+            let (sr, sg, sb, coverage) = px_color.as_rgba_tuple();
+            if coverage == 0 {
+                return;
+            }
+            let px = ox + gx;
+            let py = oy + gy;
+            if px < 0 || py < 0 || px >= pw || py >= ph {
+                return;
+            }
+            // Final source alpha: glyph coverage modulated by color alpha.
+            let sa = (coverage as u32 * global_alpha + 127) / 255;
+            if sa == 0 {
+                return;
+            }
+            let inv = 255 - sa;
+            let idx = ((py * pw + px) * 4) as usize;
+            let dr = data[idx] as u32;
+            let dg = data[idx + 1] as u32;
+            let db = data[idx + 2] as u32;
+            let da = data[idx + 3] as u32;
+            // Premultiplied source-over blend.
+            data[idx] = ((sr as u32 * sa + dr * inv + 127) / 255) as u8;
+            data[idx + 1] = ((sg as u32 * sa + dg * inv + 127) / 255) as u8;
+            data[idx + 2] = ((sb as u32 * sa + db * inv + 127) / 255) as u8;
+            data[idx + 3] = ((sa * 255 + da * inv + 127) / 255) as u8;
+        },
+    );
+}
+
 pub struct Renderer {
     font_system: FontSystem,
     swash: SwashCache,
@@ -330,6 +380,8 @@ impl Renderer {
         }
         let key = Self::text_key(text, size, weight, icon);
         self.ensure_cached(&key);
+        let ox = x.round() as i32 - self.origin_x;
+        let oy = y.round() as i32 - self.origin_y;
 
         let Renderer {
             font_system,
@@ -342,50 +394,87 @@ impl Renderer {
             return 0.0;
         };
         let width = entry.width;
-        let buffer = &mut entry.buffer;
-
-        let text_color = cosmic_text::Color::rgba(color.r, color.g, color.b, 255);
-        let global_alpha = color.a as u32;
-        let ox = x.round() as i32 - self.origin_x;
-        let oy = y.round() as i32 - self.origin_y;
-        let pw = pixmap.width() as i32;
-        let ph = pixmap.height() as i32;
-        let data = pixmap.data_mut();
-
-        buffer.draw(
-            font_system,
-            swash,
-            text_color,
-            |gx, gy, _gw, _gh, px_color| {
-                let (sr, sg, sb, coverage) = px_color.as_rgba_tuple();
-                if coverage == 0 {
-                    return;
-                }
-                let px = ox + gx;
-                let py = oy + gy;
-                if px < 0 || py < 0 || px >= pw || py >= ph {
-                    return;
-                }
-                // Final source alpha: glyph coverage modulated by color alpha.
-                let sa = (coverage as u32 * global_alpha + 127) / 255;
-                if sa == 0 {
-                    return;
-                }
-                let inv = 255 - sa;
-                let idx = ((py * pw + px) * 4) as usize;
-                let dr = data[idx] as u32;
-                let dg = data[idx + 1] as u32;
-                let db = data[idx + 2] as u32;
-                let da = data[idx + 3] as u32;
-                // Premultiplied source-over blend.
-                data[idx] = ((sr as u32 * sa + dr * inv + 127) / 255) as u8;
-                data[idx + 1] = ((sg as u32 * sa + dg * inv + 127) / 255) as u8;
-                data[idx + 2] = ((sb as u32 * sa + db * inv + 127) / 255) as u8;
-                data[idx + 3] = ((sa * 255 + da * inv + 127) / 255) as u8;
-            },
-        );
-
+        draw_buffer_to_pixmap(pixmap, font_system, swash, &mut entry.buffer, ox, oy, color);
         width
+    }
+
+    /// Draw a single icon glyph visually centered on (`center_x`, `center_y`)
+    /// (full-surface coordinates). Unlike draw_rich(), which centers by font
+    /// line metrics and advance width, this measures the actual ink bounding
+    /// box of the rasterized glyph, so icons sit dead-center in badges/bubbles
+    /// regardless of their side bearings or ascent.
+    pub fn draw_icon_centered(
+        &mut self,
+        glyph: &str,
+        size: f32,
+        weight: Weight,
+        color: Rgba,
+        center_x: f32,
+        center_y: f32,
+    ) {
+        if glyph.is_empty() {
+            return;
+        }
+        let key = Self::text_key(glyph, size, weight, true);
+        self.ensure_cached(&key);
+        let local_cx = center_x - self.origin_x as f32;
+        let local_cy = center_y - self.origin_y as f32;
+
+        let tmp = {
+            let Renderer {
+                font_system,
+                swash,
+                cache,
+                ..
+            } = self;
+            let Some(entry) = cache.get_mut(&key) else {
+                return;
+            };
+            let tw = (entry.width.ceil() as u32 + 24).max(24);
+            let th = ((size * LINE_HEIGHT_SCALE).ceil() as u32 + 24).max(24);
+            let Some(mut tmp) = Pixmap::new(tw, th) else {
+                return;
+            };
+            draw_buffer_to_pixmap(
+                &mut tmp,
+                font_system,
+                swash,
+                &mut entry.buffer,
+                12,
+                12,
+                color,
+            );
+
+            // Ink bounding box (alpha > 0).
+            let (w, h) = (tmp.width() as usize, tmp.height() as usize);
+            let data = tmp.data();
+            let (mut minx, mut miny, mut maxx, mut maxy) = (usize::MAX, usize::MAX, 0usize, 0usize);
+            for y in 0..h {
+                for x in 0..w {
+                    if data[(y * w + x) * 4 + 3] != 0 {
+                        minx = minx.min(x);
+                        maxx = maxx.max(x);
+                        miny = miny.min(y);
+                        maxy = maxy.max(y);
+                    }
+                }
+            }
+            if minx == usize::MAX {
+                return;
+            }
+            let ink_cx = (minx + maxx + 1) as f32 / 2.0;
+            let ink_cy = (miny + maxy + 1) as f32 / 2.0;
+            let dx = (local_cx - ink_cx).round() as i32;
+            let dy = (local_cy - ink_cy).round() as i32;
+            let paint = tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Nearest,
+                ..Default::default()
+            };
+            self.pixmap
+                .draw_pixmap(dx, dy, tmp.as_ref(), &paint, Transform::identity(), None);
+            tmp
+        };
+        drop(tmp);
     }
 
     #[cfg(test)]
