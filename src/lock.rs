@@ -817,6 +817,74 @@ pub fn draw_lock_screen(
     hits
 }
 
+// ---------------------------------------------------------------------------
+// Greeter session selector
+// ---------------------------------------------------------------------------
+
+/// Text of the greeter's session-switch pill, e.g. "󰍹  Niri  󰓦".
+pub fn session_pill_label(name: &str) -> String {
+    format!("󰍹  {name}  󰓦")
+}
+
+/// Width of the pill sized for the widest of `names` at the output's scale.
+pub fn session_pill_width(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    names: &[String],
+    scale: f32,
+) -> f32 {
+    let fs = (cfg.bar.font_size as f32 * scale).max(10.0);
+    let mut w = 0.0f32;
+    for name in names {
+        let label = session_pill_label(name);
+        w = w.max(measure(renderer, cfg, &label, fs, Weight::NORMAL));
+    }
+    (w + 36.0 * scale).max(190.0 * scale)
+}
+
+pub fn session_pill_height(scale: f32) -> f32 {
+    36.0 * scale
+}
+
+/// Draw the session-switch pill inside `rect` (full-screen coordinates; the
+/// renderer may be offset to a clipped surface). The label names the current
+/// desktop and is clickable to cycle sessions. Returns the clickable hit.
+pub fn draw_session_pill(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    name: &str,
+    rect: (f32, f32, f32, f32),
+    scale: f32,
+) -> Vec<Hit> {
+    let (x, y, w, h) = rect;
+    let pal = &cfg.palette;
+    let fs = (cfg.bar.font_size as f32 * scale).max(10.0);
+    renderer.fill_round_rect(x, y, w, h, h / 2.0, Rgba::rgb(0, 0, 0).with_alpha(155));
+    renderer.stroke_round_rect(x, y, w, h, h / 2.0, 1.0, pal.border.with_alpha(190));
+    let label = session_pill_label(name);
+    let tw = measure(renderer, cfg, &label, fs, Weight::NORMAL);
+    text(
+        renderer,
+        cfg,
+        x + (w - tw) / 2.0,
+        y + h / 2.0,
+        &label,
+        fs,
+        Weight::NORMAL,
+        pal.fg,
+    );
+    vec![Hit {
+        x,
+        y,
+        w,
+        h,
+        actions: HitActions {
+            click: Some(Action::SessionCycle),
+            ..Default::default()
+        },
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

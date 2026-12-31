@@ -56,6 +56,7 @@ use crate::config::{Config, Rgba};
 use crate::greetd::{self, GreetError};
 use crate::lock::{self, LockStatus, LockUi, UserInfo};
 use crate::render::Renderer;
+use crate::sessions::{self, Session};
 use crate::wallpaper;
 
 const BTN_LEFT: u32 = 0x110;
@@ -73,6 +74,7 @@ enum SurfaceKind {
     Background,
     Bar,
     Center,
+    Session,
     Menu,
 }
 
@@ -115,6 +117,8 @@ struct GreeterLayout {
     menu_y: u32,
     menu_w: u32,
     menu_h: u32,
+    /// Small surface holding the session-switch pill (only with 2+ sessions).
+    session: Option<(u32, u32, u32, u32)>,
 }
 
 struct Greeter {
@@ -133,8 +137,10 @@ struct Greeter {
     ui: LockUi,
     config: Config,
     renderer: Renderer,
+    /// Installed desktop sessions (`.desktop` files) and the selected one.
+    sessions: Vec<Session>,
+    session_idx: usize,
     greetd_sock: PathBuf,
-    session: String,
     update_tx: channel::Sender<GreetEvent>,
     dirty: bool,
     exit_ok: bool,
@@ -186,20 +192,16 @@ pub fn run(config_path: Option<&Path>) -> Result<()> {
     }
     let config = load_config(config_path)?;
     let user = resolve_user(&config)?;
+    let sessions = sessions::discover_sessions();
+    let last_session =
+        sessions::last_session_path().and_then(|p| sessions::read_last_session_from(&p));
+    let session_idx =
+        sessions::choose_initial(&sessions, &config.greeter.session, last_session.as_deref());
 
     let greetd_sock = std::env::var_os("GREETD_SOCK")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .context("GREETD_SOCK is not set; the greeter must be started by greetd")?;
-    let session = {
-        let s = config.greeter.session.trim();
-        if s.is_empty() {
-            "niri-session".to_string()
-        } else {
-            s.to_string()
-        }
-    };
-
     let conn = Connection::connect_to_env()
         .context("failed to connect to Wayland; the greeter must run inside a compositor")?;
     let (globals, event_queue) =
@@ -239,8 +241,9 @@ pub fn run(config_path: Option<&Path>) -> Result<()> {
         ui,
         config,
         renderer,
+        sessions,
+        session_idx,
         greetd_sock,
-        session,
         update_tx,
         dirty: true,
         exit_ok: false,
@@ -290,7 +293,14 @@ pub fn run(config_path: Option<&Path>) -> Result<()> {
 /// Compute the UI rectangles for an output of size `w` x `h`, matching the
 /// constants used by draw_lock_screen(). The menu rectangle includes a small
 /// padding so rounded corners/antialiasing are not clipped.
-fn layout_for(renderer: &mut Renderer, cfg: &Config, ui: &LockUi, w: u32, h: u32) -> GreeterLayout {
+fn layout_for(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    ui: &LockUi,
+    w: u32,
+    h: u32,
+    session_names: &[String],
+) -> GreeterLayout {
     let (wf, hf) = (w as f32, h as f32);
     let s = (hf / 1080.0).clamp(0.8, 1.6);
     let fs = (cfg.bar.font_size as f32 * s).max(10.0);
@@ -318,6 +328,26 @@ fn layout_for(renderer: &mut Renderer, cfg: &Config, ui: &LockUi, w: u32, h: u32
         .saturating_sub(center_y)
         .clamp(1, h.saturating_sub(center_y).max(1));
 
+    // Session-switch pill centered just below the center block (only shown
+    // when more than one desktop session is installed).
+    let session = if session_names.len() > 1 {
+        let pw = lock::session_pill_width(renderer, cfg, session_names, s);
+        let ph = lock::session_pill_height(s);
+        let px = ((wf - pw) / 2.0).floor().clamp(0.0, wf);
+        let py = (center_bottom as f32 + 6.0 * s).floor().clamp(0.0, hf);
+        let sx = (px - 4.0).floor().clamp(0.0, wf);
+        let sy = (py - 4.0).floor().clamp(0.0, hf);
+        let ex = (px + pw + 4.0).ceil().clamp(0.0, wf);
+        let ey = (py + ph + 4.0).ceil().clamp(0.0, hf);
+        if ex > sx && ey > sy {
+            Some((sx as u32, sy as u32, (ex - sx) as u32, (ey - sy) as u32))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // Power menu (top right, under the power button) plus 4 px padding.
     let menu_w = 214.0 * s;
     let row_h = 38.0 * s;
@@ -340,6 +370,7 @@ fn layout_for(renderer: &mut Renderer, cfg: &Config, ui: &LockUi, w: u32, h: u32
         menu_y,
         menu_w,
         menu_h,
+        session,
     }
 }
 
@@ -414,7 +445,15 @@ impl Greeter {
         w: u32,
         h: u32,
     ) {
-        let layout = layout_for(&mut self.renderer, &self.config, &self.ui, w, h);
+        let session_names: Vec<String> = self.sessions.iter().map(|s| s.name.clone()).collect();
+        let layout = layout_for(
+            &mut self.renderer,
+            &self.config,
+            &self.ui,
+            w,
+            h,
+            &session_names,
+        );
         // Static dimmed wallpaper (or solid shell colour) under everything.
         self.add_surface(
             output,
@@ -461,6 +500,23 @@ impl Greeter {
             (layout.center_w, layout.center_h),
             (w, h),
         );
+        // Session-switch pill (transparent padding; only with 2+ sessions).
+        if let Some((sx, sy, sw, sh)) = layout.session {
+            self.add_surface(
+                output,
+                output_name,
+                SurfaceKind::Session,
+                Layer::Overlay,
+                Anchor::TOP | Anchor::LEFT,
+                (sw, sh),
+                (sy as i32, 0, 0, sx as i32),
+                KeyboardInteractivity::None,
+                "happy-shell-greeter-session",
+                (sx, sy),
+                (sw, sh),
+                (w, h),
+            );
+        }
         // Power menu drop-down (transparent until opened).
         self.add_surface(
             output,
@@ -535,13 +591,16 @@ impl Greeter {
         let password = std::mem::take(&mut self.ui.password);
         let username = self.ui.username.clone();
         let socket = self.greetd_sock.clone();
-        let session = self.session.clone();
+        let (cmd, env) = match self.sessions.get(self.session_idx) {
+            Some(session) => (session.exec.clone(), session.start_env()),
+            None => (vec![self.config.greeter.session.clone()], Vec::new()),
+        };
         let tx = self.update_tx.clone();
         self.dirty = true;
         let spawned = std::thread::Builder::new()
             .name("greetd-auth".into())
             .spawn(move || {
-                let result = greetd::login(&socket, &username, &password, &session);
+                let result = greetd::login(&socket, &username, &password, &cmd, &env);
                 let _ = tx.send(GreetEvent::Done(result));
             });
         if let Err(err) = spawned {
@@ -611,6 +670,8 @@ impl Greeter {
         } else {
             let ctrl_alt = self.modifiers.ctrl || self.modifiers.alt || self.modifiers.logo;
             match event.keysym {
+                Keysym::Tab if !ctrl_alt => self.cycle_session(1),
+                Keysym::ISO_Left_Tab if !ctrl_alt => self.cycle_session(-1),
                 Keysym::Return | Keysym::KP_Enter => op = Op::Submit,
                 Keysym::BackSpace => {
                     self.ui.backspace();
@@ -639,9 +700,25 @@ impl Greeter {
         }
     }
 
+    /// Switch to the next/previous installed desktop session.
+    fn cycle_session(&mut self, delta: i32) {
+        if self.sessions.len() <= 1 || self.ui.status == LockStatus::Checking {
+            return;
+        }
+        let n = self.sessions.len() as i32;
+        self.session_idx = (self.session_idx as i32 + delta).rem_euclid(n) as usize;
+        if let Some(path) = sessions::last_session_path() {
+            if let Some(session) = self.sessions.get(self.session_idx) {
+                sessions::write_last_session_to(&path, &session.id);
+            }
+        }
+        self.dirty = true;
+    }
+
     fn handle_action(&mut self, action: Action) {
         match action {
             Action::LockSubmit => self.submit_password(),
+            Action::SessionCycle => self.cycle_session(1),
             Action::LockBackground => {
                 if self.ui.power_menu.take().is_some() {
                     self.dirty = true;
@@ -678,6 +755,11 @@ impl Greeter {
     fn draw(&mut self) -> bool {
         let mut all_ok = true;
         let mut any_drawn = false;
+        let session_name = self
+            .sessions
+            .get(self.session_idx)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
         for s in self.surfaces.iter_mut() {
             if !s.configured || s.width == 0 || s.height == 0 {
                 continue;
@@ -689,6 +771,13 @@ impl Greeter {
                     }
                     draw_background(&self.config, &self.shm, s)
                 }
+                SurfaceKind::Session => draw_session_surface(
+                    &mut self.renderer,
+                    &self.config,
+                    &session_name,
+                    &self.shm,
+                    s,
+                ),
                 _ => draw_ui(&mut self.renderer, &self.config, &self.ui, &self.shm, s),
             };
             match res {
@@ -803,6 +892,43 @@ fn draw_ui(
     buffer
         .attach_to(wl)
         .map_err(|e| format!("ui attach: {e}"))?;
+    s.layer.commit();
+    s.frames += 1;
+    Ok(())
+}
+
+/// Draw the small session-switch pill surface (current desktop name + swap
+/// icon). The surface is pill size plus 4 px padding for antialiasing.
+fn draw_session_surface(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    session_name: &str,
+    shm: &Shm,
+    s: &mut GreeterSurface,
+) -> Result<(), String> {
+    let (w, h) = (s.width, s.height);
+    ensure_pool(s, shm, w, h)?;
+    renderer.resize_region(w, h, s.origin_x as i32, s.origin_y as i32, None);
+    let scale = (s.screen_h as f32 / 1080.0).clamp(0.8, 1.6);
+    let pad = 4.0f32;
+    let rect = (
+        s.origin_x as f32 + pad,
+        s.origin_y as f32 + pad,
+        (w as f32 - pad * 2.0).max(1.0),
+        (h as f32 - pad * 2.0).max(1.0),
+    );
+    s.hits = lock::draw_session_pill(renderer, cfg, session_name, rect, scale);
+
+    let pool = s.pool.as_mut().ok_or("missing shm pool")?;
+    let (buffer, canvas) = pool
+        .create_buffer(w as i32, h as i32, (w * 4) as i32, wl_shm::Format::Argb8888)
+        .map_err(|e| format!("session buffer: {e}"))?;
+    renderer.copy_to_argb(canvas);
+    let wl = s.layer.wl_surface();
+    wl.damage_buffer(0, 0, w as i32, h as i32);
+    buffer
+        .attach_to(wl)
+        .map_err(|e| format!("session attach: {e}"))?;
     s.layer.commit();
     s.frames += 1;
     Ok(())
@@ -1134,8 +1260,9 @@ mod tests {
         let cfg = Config::default();
         let mut renderer = Renderer::new(&cfg.bar.font, &cfg.bar.icon_font);
         let ui = LockUi::new("fernando".into(), "Luis Fernando Gutierrez Arellano".into());
+        let names = vec!["GNOME".to_string(), "Niri".to_string()];
         for (w, h) in [(1920u32, 1080u32), (1440, 900), (1280, 720), (3840, 2160)] {
-            let l = layout_for(&mut renderer, &cfg, &ui, w, h);
+            let l = layout_for(&mut renderer, &cfg, &ui, w, h, &names);
             assert!(l.bar_h > 0 && l.bar_h < h, "{w}x{h} bar");
             assert!(l.center_w > 0 && l.center_h > 0, "{w}x{h} center");
             assert!(l.center_x + l.center_w <= w, "{w}x{h} center x");
@@ -1145,6 +1272,24 @@ mod tests {
             assert!(l.menu_x + l.menu_w <= w, "{w}x{h} menu x");
             assert!(l.menu_y + l.menu_h <= h, "{w}x{h} menu y");
             assert!(l.menu_y >= l.bar_h, "{w}x{h} menu overlaps bar");
+            let (sx, sy, sw, sh) = l.session.expect("session pill rect");
+            assert!(sw > 0 && sh > 0, "{w}x{h} session");
+            assert!(sx + sw <= w && sy + sh <= h, "{w}x{h} session bounds");
+            assert!(
+                sy >= l.center_y + l.center_h,
+                "{w}x{h} session overlaps center"
+            );
+            assert!(
+                sy.saturating_sub(4) > l.bar_h,
+                "{w}x{h} session overlaps bar"
+            );
         }
+        // A single session hides the selector.
+        let one = vec!["Niri".to_string()];
+        assert!(
+            layout_for(&mut renderer, &cfg, &ui, 1920, 1080, &one)
+                .session
+                .is_none()
+        );
     }
 }

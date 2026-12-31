@@ -189,6 +189,9 @@ lock {
 greeter {
     // Usuario que muestra e inicia sesión; vacío = primer usuario regular.
     // user "fernando"
-    // Comando de sesión que greetd ejecuta tras autenticar.
+    // Sesión inicial por defecto: id de sesión ("niri", "gnome"), comando
+    // ("niri-session") o ruta. El greeter detecta las sesiones instaladas en
+    // /usr/share/wayland-sessions y /usr/share/xsessions y muestra un botón
+    // para cambiar entre ellas (clic o Tab).
     session "niri-session"
 }

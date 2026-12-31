@@ -98,7 +98,8 @@ fn login_on(
     stream: &mut UnixStream,
     username: &str,
     password: &str,
-    session: &str,
+    cmd: &[String],
+    env: &[String],
 ) -> Result<(), GreetError> {
     write_message(stream, &Request::CreateSession { username }).map_err(GreetError::Failed)?;
 
@@ -150,8 +151,8 @@ fn login_on(
     write_message(
         stream,
         &Request::StartSession {
-            cmd: vec![session.to_string()],
-            env: Vec::new(),
+            cmd: cmd.to_vec(),
+            env: env.to_vec(),
         },
     )
     .map_err(GreetError::Failed)?;
@@ -164,13 +165,15 @@ fn login_on(
     }
 }
 
-/// Authenticate `username` with `password` through greetd and request
-/// `session` to be started once this process exits.
+/// Authenticate `username` with `password` through greetd and request the
+/// session command `cmd` (with extra environment `env`) to be started once
+/// this process exits.
 pub fn login(
     socket: &Path,
     username: &str,
     password: &str,
-    session: &str,
+    cmd: &[String],
+    env: &[String],
 ) -> Result<(), GreetError> {
     let mut stream = UnixStream::connect(socket).map_err(|e| {
         GreetError::Failed(format!(
@@ -180,7 +183,7 @@ pub fn login(
     })?;
     stream.set_read_timeout(Some(Duration::from_secs(90))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
-    login_on(&mut stream, username, password, session)
+    login_on(&mut stream, username, password, cmd, env)
 }
 
 #[cfg(test)]
@@ -203,6 +206,10 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("greetd.sock")
+    }
+
+    fn niri_cmd() -> Vec<String> {
+        vec!["/usr/bin/niri-session".to_string()]
     }
 
     fn read_json(stream: &mut UnixStream) -> serde_json::Value {
@@ -257,12 +264,25 @@ mod tests {
             write_json(s, serde_json::json!({"type": "success"}));
             let start = read_json(s);
             assert_eq!(start["type"], "start_session");
-            assert_eq!(start["cmd"], serde_json::json!(["/usr/bin/niri-session"]));
-            assert_eq!(start["env"], serde_json::json!([]));
+            assert_eq!(start["cmd"], serde_json::json!(["/usr/bin/gnome-session"]));
+            assert_eq!(
+                start["env"],
+                serde_json::json!([
+                    "XDG_SESSION_TYPE=wayland",
+                    "XDG_SESSION_DESKTOP=gnome",
+                    "XDG_CURRENT_DESKTOP=GNOME"
+                ])
+            );
             write_json(s, serde_json::json!({"type": "success"}));
             tx.send(()).unwrap();
         });
-        let got = login(&sock, "fernando", "s3creto", "/usr/bin/niri-session");
+        let cmd = vec!["/usr/bin/gnome-session".to_string()];
+        let env = vec![
+            "XDG_SESSION_TYPE=wayland".to_string(),
+            "XDG_SESSION_DESKTOP=gnome".to_string(),
+            "XDG_CURRENT_DESKTOP=GNOME".to_string(),
+        ];
+        let got = login(&sock, "fernando", "s3creto", &cmd, &env);
         assert_eq!(got, Ok(()));
         server.join().unwrap();
         rx.recv().unwrap();
@@ -305,7 +325,7 @@ mod tests {
             );
         });
         assert_eq!(
-            login(&sock, "fernando", "mala", "niri-session"),
+            login(&sock, "fernando", "mala", &niri_cmd(), &[]),
             Err(GreetError::Auth)
         );
         server.join().unwrap();
@@ -327,7 +347,7 @@ mod tests {
             );
         });
         assert_eq!(
-            login(&sock, "nadie", "x", "niri-session"),
+            login(&sock, "nadie", "x", &niri_cmd(), &[]),
             Err(GreetError::Failed("user does not exist".into()))
         );
         server.join().unwrap();
@@ -335,7 +355,7 @@ mod tests {
 
         let missing = std::env::temp_dir().join("happy-shell-greetd-no-such-socket");
         assert!(matches!(
-            login(&missing, "fernando", "x", "niri-session"),
+            login(&missing, "fernando", "x", &niri_cmd(), &[]),
             Err(GreetError::Failed(_))
         ));
     }
@@ -366,7 +386,7 @@ mod tests {
             assert_eq!(cancel["type"], "cancel_session");
         });
         assert!(matches!(
-            login(&sock, "fernando", "pw", "niri-session"),
+            login(&sock, "fernando", "pw", &niri_cmd(), &[]),
             Err(GreetError::Failed(_))
         ));
         server.join().unwrap();

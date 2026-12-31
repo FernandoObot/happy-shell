@@ -1262,6 +1262,8 @@ impl App {
                 self.dirty = true;
                 run_detached(&cmd);
             }
+            // Session switching only exists in the greetd greeter mode.
+            Action::SessionCycle => {}
             Action::TrayMenuNavigate(id) => self.tray_menu_navigate(id),
             Action::TrayMenuClick(id) => {
                 if let Some(Popup {

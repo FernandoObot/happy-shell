@@ -98,6 +98,8 @@ pub enum Action {
     LockBackground,
     LockPowerMenu,
     LockPowerCommand(String),
+    /// Cycle to the next desktop session in the greeter.
+    SessionCycle,
     /// Toggle the warm reading / night-light mode.
     ToggleReading,
     /// Scroll the launcher grid by N rows.

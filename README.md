@@ -46,7 +46,10 @@ acento.
   bandeja, D-Bus, notificaciones ni servicios; el fondo se pinta una vez y la UI vive en
   superficies layer-shell pequeñas con doble buffer (~25 MB RSS con dos monitores y wallpaper).
   Sigue tu wallpaper mediante un snapshot legible por el usuario greeter (los vídeos usan el
-  color sólido). Se instala con `sudo ./setup-greeter.sh` (reversible con `--disable`).
+  color sólido). Incluye un **selector de escritorio** (botón bajo la contraseña o `Tab`)
+  que detecta las sesiones instaladas (Niri, GNOME…) y recuerda la última elegida; permite
+  prestar el equipo y entrar en GNOME sin GDM. Se instala con `sudo ./setup-greeter.sh`
+  (reversible con `--disable`).
 - **Modo lectura** — botón en la barra (`󰌵`) que cicla entre **apagado** → **luz cálida**
   (gamma con azul reducido) → **blanco y negro** (desaturación nativa de niri vía
   `layer-rule`, en GPU) → apagado.
@@ -197,7 +200,8 @@ reiniciar):
    `~/.local/bin`).
 2. Añade la cuenta greeter (`_greetd`) a los grupos `video`, `render` e `input` para que
    niri pueda usar GPU y entrada.
-3. Crea `/var/lib/happy-shell/greeter` (del usuario, grupo del greeter, setgid) y copia ahí
+3. Crea `/var/lib/happy-shell` (0711 root:root, solo atravesable) y
+   `/var/lib/happy-shell/greeter` (del usuario, grupo del greeter, setgid) y copia ahí
    tu wallpaper actual. **Tu sesión mantiene ese snapshot al día** cuando skwd-wall cambia
    el fondo (solo si el directorio existe; sin coste si no usas greeter) y el greeter lee de
    ahí porque tu `/home` es privado. Si el fondo es un vídeo, el snapshot lo marca como tal y
@@ -220,7 +224,7 @@ reiniciar):
 Opciones útiles:
 
 ```sh
-./setup-greeter.sh --status     # ver qué hay instalado y qué display manager está activo
+sudo ./setup-greeter.sh --status   # ver qué hay instalado y qué display manager está activo
 sudo ./setup-greeter.sh --disable   # vuelve a GDM y restaura la config de greetd
 happy-shell greeter-sync        # refresca el fondo del greeter a mano desde tu sesión
 ```
@@ -256,9 +260,38 @@ Detalles de implementación:
   buffer automático). Un cambio de estado solo redibuja y daña esos rectángulos, no el frame
   completo; `mallopt` mantiene las asignaciones grandes en `mmap` para devolverlas al
   sistema al instante.
+- **Selector de escritorio**: el greeter escanea `/usr/share/wayland-sessions`,
+  `/usr/share/xsessions` y los directorios de `XDG_DATA_DIRS` (archivos `.desktop`:
+  `Name`, `Exec`, `TryExec`, `DesktopNames`, ocultos/`NoDisplay`). Con más de una sesión
+  aparece un botón centrado bajo el campo de contraseña con el nombre del escritorio actual
+  (p. ej. `󰍹 Niri 󰓦`). Un clic (o `Tab` / `Shift+Tab`) cicla entre las sesiones
+  disponibles; la elegida se guarda en
+  `~/.local/state/happy-shell/greeter-session` del usuario greeter y se recuerda en el
+  siguiente arranque. Al iniciar sesión se envía a greetd el `Exec` de la sesión (p. ej.
+  `niri-session` o `/usr/bin/gnome-session`) junto con el entorno que normalmente exporta
+  GDM: `XDG_SESSION_TYPE`, `XDG_SESSION_DESKTOP`, `XDG_CURRENT_DESKTOP` y
+  `DESKTOP_SESSION`.
 - **Salida limpia**: cuando greetd acepta `start_session`, el greeter hace flush del último
   frame y termina con código 0; el wrapper de niri lo detecta y sale, y greetd inicia la
   sesión del usuario.
+
+### GNOME y otros escritorios
+
+El greeter puede iniciar cualquier sesión instalada (en este equipo, Niri y GNOME Wayland).
+Para que GNOME funcione sin GDM y sin conflictos con happy-shell:
+
+- Se le pasan las variables de sesión de GDM (`XDG_SESSION_TYPE=wayland`,
+  `XDG_CURRENT_DESKTOP=GNOME`, etc.) y se ejecuta el `Exec` de `gnome.desktop`
+  (`/usr/bin/gnome-session`).
+- `happy-shell` **no se ejecuta en GNOME**: solo lo arranca `spawn-at-startup` de la config
+  de niri; la barra/notificaciones propias no se inician en sesiones GNOME.
+- `waybar` y `mako` siguen enmascarados (no afectan a GNOME).
+- `setup-greeter.sh` mueve `skwd-walld.service` de `default.target` a
+  `niri.service.wants` y añade un drop-in `PartOf=niri.service`: el daemon de fondos de
+  skwd solo arranca y se detiene con la sesión niri, nunca dentro de GNOME.
+- Los portales XDG eligen `gnome-portals.conf` por `XDG_CURRENT_DESKTOP=GNOME`; no hay
+  configuración de niri que interfiera.
+- La regla polkit del greeter solo afecta a la cuenta `_greetd`, no al usuario en GNOME.
 
 ## Configuración
 
@@ -401,7 +434,7 @@ Greeter de arranque (`happy-shell greeter`, sin barra ni servicios):
 
 | Escenario | RSS | Detalle |
 |---|---|---|
-| Dos monitores + wallpaper PNG + avatar | **~24.9 MB** | 14.5 MB son buffers shm (13.5 MB de fondo + UI pequeña); PSS ~18 MB |
+| Dos monitores + wallpaper PNG + avatar | **~25.2 MB** | 14.6 MB son buffers shm (13.5 MB de fondo + UI pequeña, incluido el botón de sesión); PSS ~18 MB |
 | Un monitor pequeño (niri anidado) | ~14.5 MB | sin barra de sesión ni helpers |
 | Fondo sólido (vídeo / sin snapshot) | ~1 MB menos | la superficie de fondo es color plano |
 
@@ -417,6 +450,7 @@ src/
 ├── lock.rs            # UI de inicio/bloqueo tipo GNOME (wallpaper PNG/JPEG, avatar circular, campo, energía)
 ├── greeter.rs         # modo `happy-shell greeter`: UI mínima por superficies layer-shell para greetd
 ├── greetd.rs          # cliente IPC de greetd (create_session → auth_message → start_session)
+├── sessions.rs        # descubre sesiones .desktop (Niri, GNOME…) y su comando/entorno
 ├── wallpaper.rs       # fondo skwd-wall por monitor + snapshot legible por el greeter
 ├── pam.rs             # autenticación PAM vía dlopen(libpam.so.0) sin cabeceras
 ├── bar.rs             # layout de la barra, widgets, gauges, separadores y zonas clicables
@@ -458,6 +492,9 @@ Archivos del greeter: `setup-greeter.sh` y las plantillas `greeter/niri.kdl.in`,
 - [x] **Fase 5b** — greeter de arranque real con greetd (sustituir GDM): `happy-shell greeter`,
   cliente IPC greetd, config mínima de niri, `setup-greeter.sh`, snapshot de wallpaper y
   regla polkit para el menú de energía.
+- [x] **Selector de escritorios** — botón/`Tab` en el greeter para cambiar entre Niri y
+  GNOME (o cualquier sesión `.desktop` instalada), con entorno de sesión tipo GDM y sin
+  conflictos con happy-shell/skwd en GNOME.
 - [ ] **Ideas futuras** — tooltips hover, más popups (volumen, red, bluetooth).
 
 ## Créditos

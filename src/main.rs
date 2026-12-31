@@ -12,6 +12,7 @@ mod pam;
 mod popup;
 mod render;
 mod services;
+mod sessions;
 mod state;
 mod wallpaper;
 

@@ -30,7 +30,7 @@ die() { echo "error: $*" >&2; exit 1; }
 usage() {
     cat <<EOF
 Uso: sudo ./setup-greeter.sh [OPCIONES]
-     ./setup-greeter.sh --status
+     sudo ./setup-greeter.sh --status
 
 Instala happy-shell como greeter de greetd con una sesión mínima de niri
 (sin GDM). No reinicia el equipo: el cambio se aplica en el próximo arranque.
@@ -50,6 +50,7 @@ Qué hace al activar:
   2. Añade la cuenta greeter a los grupos video, render e input.
   2b. Copia las fuentes Terminess y JetBrainsMono Nerd del usuario a
       /usr/local/share/fonts/happy-shell (el greeter no puede leer su home).
+  2c. Liga skwd-walld.service solo a niri.service (no arranca en GNOME).
   3. Crea el snapshot de fondo en $SNAPSHOT_DIR (legible por el greeter).
   4. Genera $NIRI_CONFIG (niri mínimo), $GREETER_CONFIG (tu config +
      bloque greeter) y $GREETD_CONFIG.
@@ -230,12 +231,54 @@ if [ "$FONTS_COPIED" -eq 0 ] && [ -z "$(find "$FONT_DEST" -maxdepth 1 -name '*.t
     warn "cópialas a /usr/local/share/fonts y ejecuta fc-cache -f si el login no muestra iconos"
 fi
 
+# 2c. skwd-walld (fondo gestionado por skwd para niri) está ligado a
+#     default.target, por lo que también arrancaría dentro de GNOME y podría
+#     tapar/pelear con su fondo. Lo ligamos solo a niri.service.
+SKWD_UNIT="skwd-walld.service"
+USER_WANTS="$TARGET_HOME/.config/systemd/user"
+SKWD_OLD="$USER_WANTS/default.target.wants/$SKWD_UNIT"
+SKWD_NEW_DIR="$USER_WANTS/niri.service.wants"
+SKWD_NEW="$SKWD_NEW_DIR/$SKWD_UNIT"
+if [ -L "$SKWD_OLD" ] || [ -e "$SKWD_OLD" ]; then
+    SKWD_TARGET="$(readlink -f "$SKWD_OLD" 2>/dev/null || true)"
+    if [ -n "$SKWD_TARGET" ] && [ "$SKWD_TARGET" != /dev/null ] && [ -e "$SKWD_TARGET" ]; then
+        install -d -m 755 -o "$TARGET_USER" -g "$TARGET_USER" "$SKWD_NEW_DIR"
+        ln -sfn "$SKWD_TARGET" "$SKWD_NEW"
+        chown -h "$TARGET_USER:$TARGET_USER" "$SKWD_NEW"
+    fi
+    rm -f "$SKWD_OLD"
+    say "skwd-walld.service ligado a niri.service (no se iniciará en GNOME)"
+elif [ -L "$SKWD_NEW" ]; then
+    say "skwd-walld.service ya está ligado a niri.service (no se inicia en GNOME)"
+fi
+# Drop-in: skwd-walld arranca y se detiene con niri.service; así no sobrevive
+# al cerrar la sesión niri ni aparece en GNOME.
+if [ -f /usr/lib/systemd/user/$SKWD_UNIT ] || [ -f /etc/systemd/user/$SKWD_UNIT ]; then
+    SKWD_DROPIN_DIR="$USER_WANTS/skwd-walld.service.d"
+    SKWD_DROPIN="$SKWD_DROPIN_DIR/10-niri-only.conf"
+    install -d -m 755 -o "$TARGET_USER" -g "$TARGET_USER" "$SKWD_DROPIN_DIR"
+    cat >"$SKWD_DROPIN" <<'EOF'
+# Added by happy-shell setup-greeter.sh: run only together with niri.
+[Unit]
+PartOf=niri.service
+After=niri.service
+EOF
+    chown "$TARGET_USER:$TARGET_USER" "$SKWD_DROPIN"
+    chmod 644 "$SKWD_DROPIN"
+fi
+
 # 3. Directorio del snapshot de fondo y sincronización inicial.
-#    /var/lib/happy-shell es accesible por el grupo del greeter; el subdirectorio
-#    pertenece al usuario (con setgid) para que la sesión actualice el fondo.
+#    El padre debe ser atravesable por el usuario (0711 root:root): el
+#    subdirectorio pertenece al usuario con setgid al grupo del greeter, así
+#    que solo el usuario y la cuenta greeter pueden entrar/leer su contenido,
+#    pero la sesión del usuario puede actualizar el fondo.
 say "Preparando snapshot de fondo en $SNAPSHOT_DIR..."
-install -d -m 0750 -o root -g "$GREETER_USER" /var/lib/happy-shell
+install -d -m 0711 -o root -g root /var/lib/happy-shell
+chown root:root /var/lib/happy-shell
+chmod 0711 /var/lib/happy-shell
 install -d -m 2750 -o "$TARGET_USER" -g "$GREETER_USER" "$SNAPSHOT_DIR"
+chown "$TARGET_USER:$GREETER_USER" "$SNAPSHOT_DIR"
+chmod 2750 "$SNAPSHOT_DIR"
 if [ -x /usr/sbin/runuser ]; then
     runuser -u "$TARGET_USER" -- env -u XDG_CACHE_HOME HOME="$TARGET_HOME" "$HAPPY_SHELL_BIN" greeter-sync \
         || warn "no se pudo copiar el fondo actual; el greeter usará el color sólido hasta el próximo inicio de sesión"
