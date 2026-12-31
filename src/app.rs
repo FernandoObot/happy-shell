@@ -538,6 +538,7 @@ impl App {
         height: u32,
         margins: (i32, i32, i32, i32),
         keyboard: KeyboardInteractivity,
+        exclusive_zone: i32,
         namespace: &'static str,
     ) -> Option<OverlaySurface> {
         let surface = self.compositor_state.create_surface(&self.qh);
@@ -552,7 +553,7 @@ impl App {
         layer.set_size(width, height);
         layer.set_margin(margins.0, margins.1, margins.2, margins.3);
         layer.set_keyboard_interactivity(keyboard);
-        layer.set_exclusive_zone(0);
+        layer.set_exclusive_zone(exclusive_zone);
         // Initial commit without a buffer so the compositor sends configure.
         layer.commit();
         Some(OverlaySurface {
@@ -665,6 +666,7 @@ impl App {
             h,
             (0, 0, bottom, left.max(0)),
             KeyboardInteractivity::Exclusive,
+            0,
             "happy-shell-popup",
         ) {
             self.popup = Some(Popup { surface, kind });
@@ -752,6 +754,7 @@ impl App {
             h,
             (0, 0, bottom, left),
             KeyboardInteractivity::Exclusive,
+            0,
             "happy-shell-menu",
         ) {
             self.popup = Some(Popup {
@@ -1082,6 +1085,7 @@ impl App {
             height,
             (0, right, bottom, 0),
             KeyboardInteractivity::None,
+            0,
             "happy-shell-toasts",
         ) {
             self.toasts = Some(surface);
@@ -1589,8 +1593,9 @@ impl App {
             .and_then(|i| i.logical_size)
             .map(|(w, _)| w)
             .unwrap_or((bar_w as i32 + 2 * self.config.bar.margin_sides as i32).max(1));
-        // Small gap below the bar: closer than before, without touching it.
-        let top = self.config.bar.margin_top as i32 + bar_h as i32 + 3;
+        // 6 px below the bar. With exclusive_zone = -1 the tooltip ignores
+        // the bar's exclusive zone, so this is the real visible gap.
+        let top = self.config.bar.margin_top as i32 + bar_h as i32 + 6;
         let font_size = (self.config.bar.font_size as f32 - 1.0).max(10.0);
         let icon_size = if self.config.bar.font_size > 0.0 {
             self.config.bar.icon_size() * font_size / self.config.bar.font_size
@@ -1631,6 +1636,9 @@ impl App {
             want_h,
             (top, 0, 0, left),
             KeyboardInteractivity::None,
+            // -1: ignore the bar's exclusive zone so the tooltip sits right
+            // below the bar at the requested top margin.
+            -1,
             "happy-shell-tooltip",
         ) {
             self.tooltip = Some(TooltipState {
