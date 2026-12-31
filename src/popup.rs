@@ -1061,6 +1061,189 @@ pub fn draw_tray_menu(
     hits
 }
 
+// ---------------------------------------------------------------------------
+// Bottom OSD (volume / brightness) — GNOME-like, happy-shell style
+// ---------------------------------------------------------------------------
+
+pub const OSD_W: u32 = 360;
+pub const OSD_H: u32 = 80;
+/// Margin from the bottom of the output in logical pixels.
+pub const OSD_BOTTOM: i32 = 72;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsdKind {
+    Volume,
+    Brightness,
+}
+
+/// Silver/amber colour used for over-amplified volume (> 100 %).
+const OVER_VOLUME: Rgba = Rgba::rgb(0xff, 0x9f, 0x43);
+
+const OSD_VOL_ICONS: [&str; 3] = ["󰕿", "󰖀", "󰕾"];
+const OSD_BL_ICONS: [&str; 7] = ["󰃚", "󰃛", "󰃜", "󰃝", "󰃞", "󰃟", "󰃠"];
+
+/// Draw the volume/brightness OSD card. Volume uses a 0–200 % scale with a
+/// subtle 100 % tick at the midpoint; anything above 100 % is drawn in the
+/// amber over-amplification colour instead of the accent.
+pub fn draw_osd(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    kind: OsdKind,
+    value: u8,
+    muted: bool,
+    w: u32,
+    h: u32,
+) {
+    let pal = &cfg.palette;
+    let (wf, hf) = (w as f32, h as f32);
+    // Leave a 2 px margin so the rounded border is not clipped.
+    let (px, py) = (2.0f32, 2.0f32);
+    let (pw, ph) = (wf - 4.0, hf - 4.0);
+    renderer.fill_round_rect(px, py, pw, ph, 18.0, pal.bg);
+    let over = kind == OsdKind::Volume && !muted && value > 100;
+    let border_col = if over {
+        pal.border.lerp(OVER_VOLUME, 0.5)
+    } else {
+        pal.border
+    };
+    renderer.stroke_round_rect(px, py, pw, ph, 18.0, 1.5, border_col);
+
+    // Icon bubble on the left.
+    let bubble = 46.0f32;
+    let bx = px + 16.0;
+    let by = py + (ph - bubble) / 2.0;
+    renderer.fill_round_rect(bx, by, bubble, bubble, bubble / 2.0, pal.surface_hi);
+    renderer.stroke_round_rect(
+        bx,
+        by,
+        bubble,
+        bubble,
+        bubble / 2.0,
+        1.0,
+        pal.border.with_alpha(160),
+    );
+    let (icon, icon_col) = match kind {
+        OsdKind::Volume => {
+            if muted {
+                ("󰖁", pal.muted)
+            } else if value > 100 {
+                ("󰕾", OVER_VOLUME)
+            } else {
+                let idx =
+                    ((value as usize * OSD_VOL_ICONS.len()) / 100).min(OSD_VOL_ICONS.len() - 1);
+                (OSD_VOL_ICONS[idx], pal.fg)
+            }
+        }
+        OsdKind::Brightness => {
+            let idx = ((value as usize * OSD_BL_ICONS.len()) / 100).min(OSD_BL_ICONS.len() - 1);
+            (OSD_BL_ICONS[idx], pal.fg)
+        }
+    };
+    let icon_size = 26.0f32;
+    let iw = renderer.measure_rich(icon, icon_size, icon_size, Weight::NORMAL);
+    renderer.draw_rich(
+        bx + (bubble - iw) / 2.0,
+        py + ph / 2.0,
+        icon,
+        icon_size,
+        icon_size,
+        Weight::NORMAL,
+        icon_col,
+    );
+
+    // Text area on the right: label, value, progress bar.
+    let x0 = bx + bubble + 16.0;
+    let x1 = px + pw - 18.0;
+    let bw = (x1 - x0).max(1.0);
+    let label_size = 13.0f32;
+    let value_size = 15.0f32;
+    let top_cy = py + 23.0;
+    let label = match kind {
+        OsdKind::Volume => "Volumen",
+        OsdKind::Brightness => "Brillo",
+    };
+    renderer.draw_rich(
+        x0,
+        top_cy,
+        label,
+        label_size,
+        label_size,
+        Weight::NORMAL,
+        pal.muted,
+    );
+    let value_text = if muted {
+        "Silenciado".to_string()
+    } else {
+        format!("{value}%")
+    };
+    let value_col = if muted {
+        pal.muted
+    } else if over {
+        OVER_VOLUME
+    } else {
+        pal.fg
+    };
+    let vw = renderer.measure_rich(&value_text, value_size, value_size, Weight::BOLD);
+    renderer.draw_rich(
+        x1 - vw,
+        top_cy,
+        &value_text,
+        value_size,
+        value_size,
+        Weight::BOLD,
+        value_col,
+    );
+
+    // Progress bar.
+    let bar_y = py + 45.0;
+    let bar_h = 10.0f32;
+    let track = pal.surface_hi.lerp(pal.border, 0.28);
+    renderer.fill_round_rect(x0, bar_y, bw, bar_h, bar_h / 2.0, track);
+    let bar_r = |width: f32| (bar_h / 2.0).min(width / 2.0).max(0.0);
+    match kind {
+        OsdKind::Volume => {
+            // 0–200 % scale: 100 % is the midpoint tick.
+            let frac = (value as f32 / 200.0).clamp(0.0, 1.0);
+            let half = bw * 0.5;
+            let normal = if muted {
+                (value as f32 / 200.0).clamp(0.0, 0.5)
+            } else {
+                (value.min(100) as f32 / 200.0).clamp(0.0, 0.5)
+            };
+            let nw = bw * normal;
+            if nw > 0.0 {
+                let col = if muted {
+                    pal.muted.with_alpha(170)
+                } else {
+                    pal.accent
+                };
+                renderer.fill_round_rect(x0, bar_y, nw, bar_h, bar_r(nw), col);
+            }
+            if !muted && value > 100 {
+                let ow = (bw * frac - half).max(0.0);
+                if ow > 0.0 {
+                    renderer.fill_round_rect(x0 + half, bar_y, ow, bar_h, bar_r(ow), OVER_VOLUME);
+                }
+            }
+            // 100 % threshold tick.
+            renderer.fill_rect(
+                x0 + half - 1.0,
+                bar_y - 3.0,
+                2.0,
+                bar_h + 6.0,
+                pal.fg.with_alpha(90),
+            );
+        }
+        OsdKind::Brightness => {
+            let frac = (value as f32 / 100.0).clamp(0.0, 1.0);
+            let fw = bw * frac;
+            if fw > 0.0 {
+                renderer.fill_round_rect(x0, bar_y, fw, bar_h, bar_r(fw), pal.accent);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1331,5 +1514,43 @@ mod tests {
         assert_eq!(ids, vec![2, 1]);
         assert_eq!(toasts_height(0), 0);
         assert_eq!(toasts_height(10), 16 + 3 * 74 + 2 * 8);
+    }
+    #[test]
+    fn osd_draws_normal_over_and_muted_volume() {
+        let cfg = Config::default();
+        let mut r = Renderer::new(&cfg.bar.font, &cfg.bar.icon_font);
+        let (w, h) = (OSD_W, OSD_H);
+        let sample = |r: &Renderer, x: u32, y: u32| -> (u8, u8, u8) {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            r.copy_to_argb(&mut buf);
+            let i = ((y * w + x) * 4) as usize;
+            (buf[i + 2], buf[i + 1], buf[i])
+        };
+        // Bar geometry: x0=80, bw=260; midpoint (100%) at x=210; y=52.
+        // 50% volume -> accent fill at x=100, no amber anywhere.
+        r.resize(w, h);
+        draw_osd(&mut r, &cfg, OsdKind::Volume, 50, false, w, h);
+        let c = sample(&r, 100, 52);
+        let a = cfg.palette.accent;
+        assert!((c.0 as i32 - a.r as i32).abs() <= 2 && (c.1 as i32 - a.g as i32).abs() <= 2);
+        // 150% volume -> amber over-amplified segment at x=260 (inside 50-75%).
+        r.resize(w, h);
+        draw_osd(&mut r, &cfg, OsdKind::Volume, 150, false, w, h);
+        let c = sample(&r, 260, 52);
+        assert!(
+            c.0 > 240 && (120..=190).contains(&c.1) && c.2 < 100,
+            "amber expected: {c:?}"
+        );
+        // Normal part stays accent.
+        let c = sample(&r, 100, 52);
+        assert!((c.0 as i32 - a.r as i32).abs() <= 2 && (c.1 as i32 - a.g as i32).abs() <= 2);
+        // Muted draws without panicking.
+        r.resize(w, h);
+        draw_osd(&mut r, &cfg, OsdKind::Volume, 75, true, w, h);
+        // Brightness full and zero draw without panicking.
+        r.resize(w, h);
+        draw_osd(&mut r, &cfg, OsdKind::Brightness, 100, false, w, h);
+        r.resize(w, h);
+        draw_osd(&mut r, &cfg, OsdKind::Brightness, 0, false, w, h);
     }
 }

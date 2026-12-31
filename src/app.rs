@@ -98,6 +98,14 @@ struct TooltipState {
     want_h: u32,
 }
 
+/// Bottom OSD currently shown (volume or brightness).
+struct OsdState {
+    surface: OverlaySurface,
+    kind: popup::OsdKind,
+    value: u8,
+    muted: bool,
+}
+
 /// Generic overlay layer surface (popups and notification toasts).
 struct OverlaySurface {
     output: wl_output::WlOutput,
@@ -202,6 +210,11 @@ pub struct App {
     /// Current pointer position over a bar (for tooltips).
     hover: Option<HoverState>,
     tooltip: Option<TooltipState>,
+    /// Volume / brightness OSD shown at the bottom of the focused output.
+    osd: Option<OsdState>,
+    osd_seq: u64,
+    /// Ignore the first audio update at startup (no OSD for initial state).
+    audio_seen: bool,
     /// Output where the pointer last interacted (used to place popups).
     active_output: Option<wl_output::WlOutput>,
     /// Desktop entries for the launcher, loaded lazily.
@@ -272,6 +285,9 @@ impl App {
             toasts: None,
             hover: None,
             tooltip: None,
+            osd: None,
+            osd_seq: 0,
+            audio_seen: false,
             active_output: None,
             apps: None,
             app_icons: HashMap::new(),
@@ -337,6 +353,24 @@ impl App {
                     }
                 }
             }
+            Update::Audio(audio) => {
+                let first = !self.audio_seen;
+                self.audio_seen = true;
+                let volume_changed = audio.sink_volume != self.widgets.audio.sink_volume;
+                let mute_changed = audio.sink_muted != self.widgets.audio.sink_muted;
+                let (volume, muted) = (audio.sink_volume, audio.sink_muted);
+                if self.widgets.apply(Update::Audio(audio)) {
+                    self.dirty = true;
+                }
+                if !first && (volume_changed || mute_changed) {
+                    self.show_osd(popup::OsdKind::Volume, volume, muted);
+                }
+            }
+            Update::OsdExpire(seq) => {
+                if seq == self.osd_seq && self.osd.take().is_some() {
+                    self.dirty = true;
+                }
+            }
             other => {
                 let is_notifications = matches!(other, Update::Notifications(_));
                 if self.widgets.apply(other) {
@@ -398,7 +432,16 @@ impl App {
             self.last_clock = text;
             self.dirty = true;
         }
+        let prev_backlight = self.widgets.sys.backlight_percent;
         if self.sys_poller.poll(&mut self.widgets.sys, &self.config) {
+            // Backlight changed outside happy-shell (e.g. external tool):
+            // mirror it with the OSD too. Changes made through
+            // adjust_brightness already update sys and show the OSD directly.
+            if let (Some(old), Some(new)) = (prev_backlight, self.widgets.sys.backlight_percent) {
+                if old != new {
+                    self.show_osd(popup::OsdKind::Brightness, new, false);
+                }
+            }
             self.dirty = true;
         }
         self.maybe_sync_greeter_wallpaper();
@@ -456,6 +499,8 @@ impl App {
             }
             "close" => self.close_popup(),
             "lock" => self.lock_session(),
+            "brightness-up" => self.adjust_brightness(1),
+            "brightness-down" => self.adjust_brightness(-1),
             _ => {}
         }
         self.redraw_if_dirty();
@@ -830,6 +875,7 @@ impl App {
         self.close_popup();
         self.hover = None;
         self.tooltip = None;
+        self.osd = None;
         match self.session_lock_state.lock(&self.qh) {
             Ok(session_lock) => {
                 let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
@@ -1347,6 +1393,7 @@ impl App {
                     .refresh_now(&mut self.widgets.sys, &self.config);
                 self.dirty = true;
             }
+            Action::BrightnessStep(delta) => self.adjust_brightness(delta),
             Action::ToggleReading => {
                 let next = self.widgets.reading.next();
                 self.set_reading_mode(next);
@@ -1526,6 +1573,9 @@ impl App {
         if !self.draw_tooltip() {
             all_ok = false;
         }
+        if !self.draw_osd() {
+            all_ok = false;
+        }
         if !self.draw_toasts() {
             all_ok = false;
         }
@@ -1695,6 +1745,117 @@ impl App {
         let tip = self.tooltip.as_mut().unwrap();
         commit_overlay(
             &mut tip.surface,
+            &self.renderer,
+            &self.shm,
+            &self.conn,
+            &mut self.exit,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Bottom OSD (volume / brightness)
+    // -----------------------------------------------------------------------
+
+    /// Raise/lower the backlight and show the OSD immediately.
+    fn adjust_brightness(&mut self, delta: i32) {
+        if let Some(pct) = sys::step_backlight(&self.config, delta) {
+            self.widgets.sys.backlight_percent = Some(pct);
+            self.show_osd(popup::OsdKind::Brightness, pct, false);
+            self.dirty = true;
+        }
+    }
+
+    fn restart_osd_timer(&mut self) {
+        self.osd_seq = self.osd_seq.wrapping_add(1);
+        let seq = self.osd_seq;
+        if let Some(tx) = self.update_tx.clone() {
+            let _ = std::thread::Builder::new()
+                .name("osd-hide".into())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1600));
+                    let _ = tx.send(Update::OsdExpire(seq));
+                });
+        }
+    }
+
+    /// Show or update the bottom OSD on the focused output. Reuses the same
+    /// overlay while it stays visible and resets the 1.6 s auto-hide timer.
+    fn show_osd(&mut self, kind: popup::OsdKind, value: u8, muted: bool) {
+        if self.lock.is_some() {
+            return;
+        }
+        let Some(output) = self.focused_or_first_output() else {
+            return;
+        };
+        let out_w = self
+            .output_state
+            .info(&output)
+            .and_then(|i| i.logical_size)
+            .map(|(w, _)| w)
+            .unwrap_or(1920);
+        let w = popup::OSD_W;
+        let h = popup::OSD_H;
+        let left = ((out_w - w as i32) / 2).max(0);
+        let mut reuse = false;
+        if let Some(osd) = self.osd.as_mut() {
+            if osd.surface.output == output {
+                osd.kind = kind;
+                osd.value = value;
+                osd.muted = muted;
+                reuse = true;
+            }
+        }
+        if reuse {
+            self.dirty = true;
+            self.restart_osd_timer();
+            return;
+        }
+        self.osd = None;
+        if let Some(surface) = self.create_overlay(
+            &output,
+            Anchor::BOTTOM | Anchor::LEFT,
+            w,
+            h,
+            (0, 0, popup::OSD_BOTTOM, left),
+            KeyboardInteractivity::None,
+            -1,
+            "happy-shell-osd",
+        ) {
+            self.osd = Some(OsdState {
+                surface,
+                kind,
+                value,
+                muted,
+            });
+            self.dirty = true;
+            self.restart_osd_timer();
+        }
+    }
+
+    fn draw_osd(&mut self) -> bool {
+        let Some(osd) = self.osd.as_ref() else {
+            return true;
+        };
+        if !osd.surface.configured {
+            return true;
+        }
+        let (w, h) = (osd.surface.width, osd.surface.height);
+        if w == 0 || h == 0 {
+            return true;
+        }
+        self.renderer.resize(w, h);
+        popup::draw_osd(
+            &mut self.renderer,
+            &self.config,
+            osd.kind,
+            osd.value,
+            osd.muted,
+            w,
+            h,
+        );
+        let osd = self.osd.as_mut().unwrap();
+        commit_overlay(
+            &mut osd.surface,
             &self.renderer,
             &self.shm,
             &self.conn,
@@ -2072,6 +2233,13 @@ impl OutputHandler for App {
         {
             self.tooltip = None;
         }
+        if self
+            .osd
+            .as_ref()
+            .is_some_and(|o| o.surface.output == output)
+        {
+            self.osd = None;
+        }
         if self.hover.as_ref().is_some_and(|h| h.output == output) {
             self.hover = None;
         }
@@ -2112,6 +2280,14 @@ impl LayerShellHandler for App {
             .is_some_and(|t| t.surface.layer.wl_surface() == surface)
         {
             self.tooltip = None;
+            return;
+        }
+        if self
+            .osd
+            .as_ref()
+            .is_some_and(|o| o.surface.layer.wl_surface() == surface)
+        {
+            self.osd = None;
             return;
         }
         self.bars.retain(|bar| bar.layer.wl_surface() != surface);
@@ -2217,6 +2393,22 @@ impl LayerShellHandler for App {
             .filter(|t| t.surface.layer.wl_surface() == surface)
         {
             let s = &mut tip.surface;
+            if w > 0 {
+                s.width = w;
+            }
+            if h > 0 {
+                s.height = h;
+            }
+            s.configured = true;
+            self.dirty = true;
+            return;
+        }
+        if let Some(osd) = self
+            .osd
+            .as_mut()
+            .filter(|o| o.surface.layer.wl_surface() == surface)
+        {
+            let s = &mut osd.surface;
             if w > 0 {
                 s.width = w;
             }

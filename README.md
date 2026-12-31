@@ -24,6 +24,10 @@ acento.
   de esas métricas (un solo refresco; después todo sigue con su cadencia normal de 1 s).
   Al pasar el cursor sobre cualquier widget aparece un **tooltip** con su valor (brillo %,
   volumen %, batería, temperatura, red…). El scroll de volumen tiene **tope en 200 %**.
+  Al cambiar volumen o brillo (scroll en la barra o teclas de niri) aparece abajo en el
+  centro un **OSD** estilo GNOME con nuestro diseño: icono, porcentaje y barra; en volumen,
+  la barra usa escala 0–200 % con marca en el 100 % y todo lo que pasa de 100 % se pinta en
+  ámbar (icono, porcentaje, borde y tramo de barra).
 - **Launcher** — cuadrícula de 5 columnas de iconos de aplicaciones con buscador, centrada
   en la pantalla. Filtra al escribir, se navega con flechas o rueda del ratón y se lanza con
   `Enter` o clic. Carga los iconos del tema (PNG o SVG con `rsvg-convert`).
@@ -161,6 +165,10 @@ spawn-at-startup "happy-shell"
 Mod+Return hotkey-overlay-title="Lanzador: happy-shell" { spawn "happy-shell" "launcher"; }
 Mod+M hotkey-overlay-title="Energía: happy-shell" { spawn "happy-shell" "power"; }
 Super+L hotkey-overlay-title="Bloqueo de pantalla: happy-shell" { spawn "happy-shell" "lock"; }
+
+// Brillo con OSD propio (sustituye a brightnessctl directo en las teclas)
+XF86MonBrightnessUp allow-when-locked=true { spawn "happy-shell" "brightness-up"; }
+XF86MonBrightnessDown allow-when-locked=true { spawn "happy-shell" "brightness-down"; }
 
 // Modo blanco y negro del botón de modo lectura (background-effect saturation 0)
 layer-rule {
@@ -376,8 +384,8 @@ greeter {
 | `mpris`, `media-prev`, `media-play`, `media-next` | reproductor activo y controles (iconos por reproductor, `max-length`) |
 | `reading` | botón de modo lectura en 3 estados (apagado → luz cálida → blanco y negro) |
 | `microphone` | mute del micrófono; clic para alternar |
-| `volume` | volumen del sink, mute y scroll ±5 % con tope 200 % (`wpctl -l 2.0`); clic: mute, clic derecho: pavucontrol |
-| `backlight`, `battery` | brillo y batería desde `/sys`; tooltip con porcentaje/estado |
+| `volume` | volumen del sink, mute y scroll ±5 % con tope 200 % (`wpctl -l 2.0`); OSD inferior (ámbar por encima del 100 %); clic: mute, clic derecho: pavucontrol |
+| `backlight`, `battery` | brillo y batería desde `/sys`; scroll en `backlight`: ±10 % con OSD (`brightnessctl`); tooltip con porcentaje/estado |
 | `power` | menú de energía nativo (`shutdown`, `reboot`, `suspend`, `logout` configurables) |
 | `workspaces` (opcional) | workspaces de niri por output; si no está en ninguna sección no se abre su IPC |
 
@@ -407,6 +415,7 @@ desaparecen al salir de la barra o abrir un popup.
 | `happy-shell calendar` | abre/cierra el calendario |
 | `happy-shell reading` | cicla el modo lectura (apagado → luz cálida → blanco y negro) |
 | `happy-shell lock` | bloquea la sesión (pantalla de inicio/bloqueo) |
+| `happy-shell brightness-up` / `brightness-down` | sube/baja el brillo un 10 % y muestra el OSD |
 | `happy-shell close` | cierra cualquier popup |
 | `happy-shell greeter` | modo greeter (lo arranca greetd dentro de niri; usa `--config`) |
 | `happy-shell greeter-sync` | copia tu wallpaper actual al snapshot del greeter |
@@ -509,7 +518,8 @@ Archivos del greeter: `setup-greeter.sh` y las plantillas `greeter/niri.kdl.in`,
   GNOME (o cualquier sesión `.desktop` instalada), con entorno de sesión tipo GDM y sin
   conflictos con happy-shell/skwd en GNOME.
 - [x] **Barra interactiva** — refresco inmediato de CPU/RAM/temperatura con clic izquierdo,
-  tooltips al pasar el cursor y tope de volumen al 200 %.
+  tooltips al pasar el cursor, tope de volumen al 200 % y OSD inferior de volumen/brillo
+  con color ámbar por encima del 100 %.
 - [ ] **Ideas futuras** — más popups (volumen, red, bluetooth).
 
 ## Créditos

@@ -176,7 +176,10 @@ impl Widgets {
             Update::Mpris(v) => replace(&mut self.mpris, v),
             Update::Tray(v) => replace(&mut self.tray, v),
             Update::Notifications(v) => replace(&mut self.notifications, v),
-            Update::AppIcons(_) | Update::TrayMenu(_) | Update::LockAuth(_) => false,
+            Update::AppIcons(_)
+            | Update::TrayMenu(_)
+            | Update::LockAuth(_)
+            | Update::OsdExpire(_) => false,
         }
     }
 }
@@ -205,4 +208,6 @@ pub enum Update {
     TrayMenu(Box<MenuTree>),
     /// Result of a PAM authentication attempt from the lock screen.
     LockAuth(Result<(), String>),
+    /// Hide the bottom OSD if it is still showing this generation.
+    OsdExpire(u64),
 }

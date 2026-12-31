@@ -105,6 +105,8 @@ pub enum Action {
     SessionCycle,
     /// Force an immediate refresh of CPU / memory / temperature.
     RefreshSysMetrics,
+    /// Raise/lower the backlight by 10 % (with OSD).
+    BrightnessStep(i32),
     /// Toggle the warm reading / night-light mode.
     ToggleReading,
     /// Scroll the launcher grid by N rows.
@@ -622,6 +624,7 @@ fn widget_actions(ctx: &Ctx, name: &str) -> HitActions {
             match name {
                 // WirePlumber clamps the resulting volume at 200 %.
                 "volume" | "pulseaudio" => cmd("wpctl set-volume -l 2.0 @DEFAULT_SINK@ 5%+"),
+                "backlight" => Some(Action::BrightnessStep(1)),
                 _ => None,
             },
         ),
@@ -630,6 +633,7 @@ fn widget_actions(ctx: &Ctx, name: &str) -> HitActions {
             "scroll-down",
             match name {
                 "volume" | "pulseaudio" => cmd("wpctl set-volume @DEFAULT_SINK@ 5%-"),
+                "backlight" => Some(Action::BrightnessStep(-1)),
                 _ => None,
             },
         ),
@@ -1625,6 +1629,9 @@ mod tests {
             Some(Action::Run(cmd)) => assert!(cmd.contains("5%-")),
             other => panic!("unexpected scroll-down action: {other:?}"),
         }
+        let bl = widget_actions(&ctx, "backlight");
+        assert!(matches!(bl.scroll_up, Some(Action::BrightnessStep(1))));
+        assert!(matches!(bl.scroll_down, Some(Action::BrightnessStep(-1))));
         // A custom click in the config still overrides the default.
         let custom = Config::parse(r##"modules { cpu { click "echo custom" } }"##).unwrap();
         let cctx = Ctx {

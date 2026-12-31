@@ -60,6 +60,8 @@ COMMANDS (sent to the running instance; useful for compositor keybindings):
     calendar       Toggle the calendar popup
     reading        Toggle the warm reading / night-light mode
     lock           Lock the session (GNOME-style login / lock screen)
+    brightness-up  Raise the backlight by 10 % (shows the OSD)
+    brightness-down Lower the backlight by 10 % (shows the OSD)
     close          Close any open popup
 
 LOCAL MODES:
@@ -91,7 +93,8 @@ fn parse_args() -> Result<Cli> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "launcher" | "power" | "calendar" | "reading" | "lock" | "close" => {
+            "launcher" | "power" | "calendar" | "reading" | "lock" | "brightness-up"
+            | "brightness-down" | "close" => {
                 return Ok(Cli::Command(arg));
             }
             "greeter" | "greeter-sync" => {

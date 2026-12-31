@@ -1,4 +1,5 @@
 use std::fs;
+use std::process::{Command, Stdio};
 
 use crate::config::Config;
 use crate::state::{BatteryState, BatteryStatus, SysState};
@@ -123,6 +124,24 @@ impl Poller {
 
         changed
     }
+}
+
+/// Raise/lower the backlight by 10 % with `brightnessctl` (same tool the
+/// niri brightness keys use) and return the resulting percentage from sysfs.
+pub fn step_backlight(cfg: &Config, delta: i32) -> Option<u8> {
+    let step = if delta >= 0 { "+10%" } else { "10%-" };
+    let status = Command::new("brightnessctl")
+        .args(["--class=backlight", "set", step])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    let device = cfg.widget("backlight").s_or("device", "intel_backlight");
+    read_backlight(&device)
 }
 
 fn read_cpu_times() -> Option<(u64, u64)> {

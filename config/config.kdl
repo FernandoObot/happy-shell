@@ -134,6 +134,8 @@ modules {
         format "{icon}"
         format-icons "󰃚" "󰃛" "󰃜" "󰃝" "󰃞" "󰃟" "󰃠"
         gauge 0
+        // scroll-up/scroll-down (por defecto): brillo ±10 % con OSD inferior.
+        // Se puede sobrescribir con "scroll-up" / "scroll-down".
     }
     mpris {
         format "{player_icon} {title} - {artist}"
