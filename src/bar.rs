@@ -93,6 +93,11 @@ pub enum Action {
     TrayMenuNavigate(i32),
     /// Click a DBusMenu item.
     TrayMenuClick(i32),
+    /// Lock screen actions.
+    LockSubmit,
+    LockBackground,
+    LockPowerMenu,
+    LockPowerCommand(String),
     /// Toggle the warm reading / night-light mode.
     ToggleReading,
     /// Scroll the launcher grid by N rows.

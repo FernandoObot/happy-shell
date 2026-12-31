@@ -1,0 +1,738 @@
+//! GNOME-style login / lock screen UI: wallpaper backdrop, top bar with clock
+//! and power menu, user avatar + full name, password field with submit arrow.
+
+use chrono::{Datelike, Local, Timelike};
+use cosmic_text::Weight;
+use tiny_skia::{Paint, Pixmap, PixmapPaint, Transform};
+
+use crate::bar::{Action, Hit, HitActions};
+use crate::config::{Config, Palette, Rgba};
+use crate::render::Renderer;
+
+const WEEKDAYS_ES: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
+const MONTHS_ES: [&str; 12] = [
+    "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockStatus {
+    Idle,
+    Checking,
+    Error(String),
+}
+
+pub struct LockUi {
+    pub username: String,
+    pub full_name: String,
+    pub password: String,
+    pub status: LockStatus,
+    /// Index of the selected entry while the power menu is open.
+    pub power_menu: Option<usize>,
+    pub clock: String,
+}
+
+impl LockUi {
+    pub fn new(username: String, full_name: String) -> Self {
+        Self {
+            username,
+            full_name,
+            password: String::new(),
+            status: LockStatus::Idle,
+            power_menu: None,
+            clock: current_clock_text(),
+        }
+    }
+
+    pub fn refresh_clock(&mut self) -> bool {
+        let text = current_clock_text();
+        if text != self.clock {
+            self.clock = text;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        if matches!(self.status, LockStatus::Error(_)) {
+            self.status = LockStatus::Idle;
+        }
+        self.password.push(c);
+    }
+
+    pub fn backspace(&mut self) {
+        if matches!(self.status, LockStatus::Error(_)) {
+            self.status = LockStatus::Idle;
+        }
+        self.password.pop();
+    }
+}
+
+/// Top-bar clock text, e.g. "mié 31 dic  11:25".
+pub fn current_clock_text() -> String {
+    let now = Local::now();
+    let wd = WEEKDAYS_ES[now.weekday().num_days_from_monday() as usize];
+    let mo = MONTHS_ES[(now.month() - 1) as usize];
+    format!(
+        "{} {} {}  {:02}:{:02}",
+        wd,
+        now.day(),
+        mo,
+        now.hour(),
+        now.minute()
+    )
+}
+
+/// (username, full display name) for the current user (GECOS name from /etc/passwd).
+pub fn user_identity() -> (String, String) {
+    let username = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "usuario".to_string());
+    let full = std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut it = line.split(':');
+                let name = it.next()?;
+                if name != username {
+                    return None;
+                }
+                let _pw = it.next()?;
+                let _uid = it.next()?;
+                let _gid = it.next()?;
+                let gecos = it.next().unwrap_or("");
+                let gecos = gecos.split(',').next().unwrap_or("").trim();
+                (!gecos.is_empty()).then(|| gecos.to_string())
+            })
+        })
+        .unwrap_or_else(|| username.clone());
+    (username, full)
+}
+
+/// Power menu entries of the lock screen (key, label, icon).
+pub const LOCK_POWER_ITEMS: [(&str, &str, &str); 3] = [
+    ("suspend", "Suspender", "󰒲"),
+    ("reboot", "Reiniciar", "󰜉"),
+    ("shutdown", "Apagar", ""),
+];
+
+pub fn lock_power_command(cfg: &Config, key: &str) -> String {
+    crate::popup::power_command(cfg, key)
+}
+
+/// Load a PNG wallpaper scaled to cover (width, height) and dimmed so the
+/// lock UI stays readable (GNOME-like).
+pub fn load_wallpaper(path: &str, width: u32, height: u32) -> Option<Pixmap> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let src = Pixmap::decode_png(&bytes).ok()?;
+    let (sw, sh) = (src.width() as f32, src.height() as f32);
+    if sw <= 0.0 || sh <= 0.0 {
+        return None;
+    }
+    let (dw, dh) = (width as f32, height as f32);
+    let scale = (dw / sw).max(dh / sh);
+    let tx = (dw - sw * scale) / 2.0;
+    let ty = (dh - sh * scale) / 2.0;
+
+    let mut out = Pixmap::new(width, height)?;
+    out.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+    let paint = PixmapPaint {
+        quality: tiny_skia::FilterQuality::Bilinear,
+        opacity: 1.0,
+        blend_mode: tiny_skia::BlendMode::SourceOver,
+    };
+    out.draw_pixmap(
+        0,
+        0,
+        src.as_ref(),
+        &paint,
+        Transform::from_row(scale, 0.0, 0.0, scale, tx, ty),
+        None,
+    );
+
+    // Darken the wallpaper (and keep it slightly desaturated dark) for contrast.
+    let mut dim = Paint::default();
+    dim.set_color(tiny_skia::Color::from_rgba(0.0, 0.0, 0.0, 0.42)?);
+    dim.anti_alias = false;
+    let rect = tiny_skia::Rect::from_xywh(0.0, 0.0, dw, dh)?;
+    out.fill_rect(rect, &dim, Transform::identity(), None);
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Drawing helpers (same text/icon conventions as the bar and popups)
+// ---------------------------------------------------------------------------
+
+fn on_color(pal: &Palette) -> Rgba {
+    let a = pal.accent;
+    let luma = 0.299 * a.r as f32 + 0.587 * a.g as f32 + 0.114 * a.b as f32;
+    if luma > 150.0 {
+        Rgba::rgb(pal.bg.r, pal.bg.g, pal.bg.b)
+    } else {
+        Rgba::rgb(pal.fg.r, pal.fg.g, pal.fg.b)
+    }
+}
+
+fn icon_size_for(cfg: &Config, size: f32) -> f32 {
+    if cfg.bar.font_size > 0.0 {
+        cfg.bar.icon_size() * size / cfg.bar.font_size
+    } else {
+        size
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    x: f32,
+    y_center: f32,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    color: Rgba,
+) -> f32 {
+    renderer.draw_rich(
+        x,
+        y_center,
+        text,
+        size,
+        icon_size_for(cfg, size),
+        weight,
+        color,
+    )
+}
+
+fn measure(renderer: &mut Renderer, cfg: &Config, text: &str, size: f32, weight: Weight) -> f32 {
+    renderer.measure_rich(text, size, icon_size_for(cfg, size), weight)
+}
+
+fn truncate_to_width(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    max_w: f32,
+) -> String {
+    if measure(renderer, cfg, text, size, weight) <= max_w {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let candidate = format!("{out}{ch}…");
+        if measure(renderer, cfg, &candidate, size, weight) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+/// Render the lock / login screen. Returns the clickable regions.
+/// `has_wallpaper` tells whether the pixmap already has the backdrop drawn.
+pub fn draw_lock_screen(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    ui: &LockUi,
+    w: u32,
+    h: u32,
+    has_wallpaper: bool,
+) -> Vec<Hit> {
+    let (wf, hf) = (w as f32, h as f32);
+    let pal = &cfg.palette;
+    let s = (hf / 1080.0).clamp(0.8, 1.6);
+    let fs = (cfg.bar.font_size as f32 * s).max(10.0);
+    let mut hits = Vec::new();
+
+    if !has_wallpaper {
+        // Graphite fallback backdrop with a soft accent glow.
+        renderer.fill_rect(0.0, 0.0, wf, hf, Rgba::rgb(pal.bg.r, pal.bg.g, pal.bg.b));
+        let glow_d = hf * 1.1;
+        renderer.fill_round_rect(
+            wf * 0.5 - glow_d / 2.0,
+            hf * 0.38 - glow_d / 2.0,
+            glow_d,
+            glow_d,
+            glow_d / 2.0,
+            pal.accent.with_alpha(14),
+        );
+        let glow2 = hf * 0.55;
+        renderer.fill_round_rect(
+            wf * 0.15 - glow2 / 2.0,
+            hf * 0.9 - glow2 / 2.0,
+            glow2,
+            glow2,
+            glow2 / 2.0,
+            pal.surface.with_alpha(90),
+        );
+    }
+
+    // ----- Top bar -----
+    let bar_h = (42.0 * s).round();
+    renderer.fill_rect(0.0, 0.0, wf, bar_h, Rgba::rgb(0, 0, 0).with_alpha(95));
+    renderer.fill_rect(0.0, bar_h - 1.0, wf, 1.0, pal.border.with_alpha(120));
+    let bar_cy = bar_h / 2.0;
+
+    // Centered clock.
+    let clock_size = fs + 1.0;
+    let cw = measure(renderer, cfg, &ui.clock, clock_size, Weight::NORMAL);
+    text(
+        renderer,
+        cfg,
+        (wf - cw) / 2.0,
+        bar_cy,
+        &ui.clock,
+        clock_size,
+        Weight::NORMAL,
+        pal.fg,
+    );
+
+    // Power button on the right.
+    let btn_cx = wf - 30.0 * s;
+    let power_color = if ui.power_menu.is_some() {
+        pal.accent
+    } else {
+        pal.fg
+    };
+    let icon = "";
+    let iw = measure(renderer, cfg, icon, fs + 2.0, Weight::NORMAL);
+    text(
+        renderer,
+        cfg,
+        btn_cx - iw / 2.0,
+        bar_cy,
+        icon,
+        fs + 2.0,
+        Weight::NORMAL,
+        power_color,
+    );
+    hits.push(Hit {
+        x: btn_cx - 22.0 * s,
+        y: 0.0,
+        w: 44.0 * s,
+        h: bar_h,
+        actions: HitActions {
+            click: Some(Action::LockPowerMenu),
+            ..Default::default()
+        },
+    });
+
+    // ----- Center block: avatar, name, password field -----
+    let cx = wf / 2.0;
+    let avatar_d = 108.0 * s;
+    let avatar_cy = hf * 0.365;
+    renderer.fill_round_rect(
+        cx - avatar_d / 2.0,
+        avatar_cy - avatar_d / 2.0,
+        avatar_d,
+        avatar_d,
+        avatar_d / 2.0,
+        Rgba::rgb(0, 0, 0).with_alpha(120),
+    );
+    renderer.stroke_round_rect(
+        cx - avatar_d / 2.0,
+        avatar_cy - avatar_d / 2.0,
+        avatar_d,
+        avatar_d,
+        avatar_d / 2.0,
+        2.0,
+        pal.accent.with_alpha(200),
+    );
+    // Person silhouette glyph, centered in the avatar circle.
+    let avatar_glyph = "󰀄";
+    let glyph_size = 44.0 * s;
+    let gw = measure(renderer, cfg, avatar_glyph, glyph_size, Weight::NORMAL);
+    text(
+        renderer,
+        cfg,
+        cx - gw / 2.0,
+        avatar_cy,
+        avatar_glyph,
+        glyph_size,
+        Weight::NORMAL,
+        pal.fg,
+    );
+
+    // Full name.
+    let name_cy = avatar_cy + avatar_d / 2.0 + 30.0 * s;
+    let name_size = fs + 2.0;
+    let name = truncate_to_width(
+        renderer,
+        cfg,
+        &ui.full_name,
+        name_size,
+        Weight::BOLD,
+        wf * 0.8,
+    );
+    let nw = measure(renderer, cfg, &name, name_size, Weight::BOLD);
+    text(
+        renderer,
+        cfg,
+        cx - nw / 2.0,
+        name_cy,
+        &name,
+        name_size,
+        Weight::BOLD,
+        pal.fg,
+    );
+
+    // Password field.
+    let field_w = (340.0 * s).clamp(260.0, wf * 0.6);
+    let field_h = 46.0 * s;
+    let field_x = cx - field_w / 2.0;
+    let field_y = name_cy + 24.0 * s;
+    let field_r = 12.0 * s;
+    let text_cy = field_y + field_h / 2.0;
+    let (border_color, border_w) = match &ui.status {
+        LockStatus::Idle => (pal.border, 1.0),
+        LockStatus::Checking => (pal.accent, 1.0),
+        LockStatus::Error(_) => (pal.urgent, 2.0),
+    };
+    renderer.fill_round_rect(
+        field_x,
+        field_y,
+        field_w,
+        field_h,
+        field_r,
+        Rgba::rgb(0, 0, 0).with_alpha(140),
+    );
+    renderer.stroke_round_rect(
+        field_x,
+        field_y,
+        field_w,
+        field_h,
+        field_r,
+        border_w,
+        border_color,
+    );
+
+    let arrow_d = 32.0 * s;
+    let arrow_cx = field_x + field_w - 8.0 * s - arrow_d / 2.0;
+    let arrow_cy = text_cy;
+    let text_area_w = field_w - 24.0 * s - arrow_d - 10.0 * s;
+
+    if ui.password.is_empty() {
+        text(
+            renderer,
+            cfg,
+            field_x + 18.0 * s,
+            text_cy,
+            "Contraseña",
+            fs,
+            Weight::NORMAL,
+            pal.muted,
+        );
+    } else {
+        let dot_d = 7.0 * s;
+        let step = 12.0 * s;
+        let max_dots = ((text_area_w / step).floor() as usize).max(1);
+        let n = ui.password.chars().count().min(max_dots);
+        let mut dx = field_x + 18.0 * s;
+        for _ in 0..n {
+            renderer.fill_round_rect(dx, text_cy - dot_d / 2.0, dot_d, dot_d, dot_d / 2.0, pal.fg);
+            dx += step;
+        }
+        if ui.status != LockStatus::Checking {
+            renderer.fill_rect(dx + 1.0, text_cy - 8.0 * s, 2.0, 16.0 * s, pal.accent);
+        }
+    }
+
+    // Submit arrow (inside the field, right side).
+    let can_submit = !ui.password.is_empty() && ui.status != LockStatus::Checking;
+    let arrow_bg = if can_submit {
+        pal.accent
+    } else {
+        pal.surface_hi.with_alpha(170)
+    };
+    renderer.fill_round_rect(
+        arrow_cx - arrow_d / 2.0,
+        arrow_cy - arrow_d / 2.0,
+        arrow_d,
+        arrow_d,
+        arrow_d / 2.0,
+        arrow_bg,
+    );
+    let arrow_color = if can_submit { on_color(pal) } else { pal.faint };
+    let arrow_glyph = "󰁔";
+    let aw = measure(renderer, cfg, arrow_glyph, fs, Weight::NORMAL);
+    text(
+        renderer,
+        cfg,
+        arrow_cx - aw / 2.0,
+        arrow_cy,
+        arrow_glyph,
+        fs,
+        Weight::NORMAL,
+        arrow_color,
+    );
+    hits.push(Hit {
+        x: arrow_cx - arrow_d / 2.0 - 4.0,
+        y: arrow_cy - arrow_d / 2.0 - 4.0,
+        w: arrow_d + 8.0,
+        h: arrow_d + 8.0,
+        actions: HitActions {
+            click: Some(Action::LockSubmit),
+            ..Default::default()
+        },
+    });
+
+    // Status / error line under the field.
+    let status_cy = field_y + field_h + 22.0 * s;
+    match &ui.status {
+        LockStatus::Idle => {}
+        LockStatus::Checking => {
+            let msg = "Comprobando…";
+            let mw = measure(renderer, cfg, msg, fs, Weight::NORMAL);
+            text(
+                renderer,
+                cfg,
+                cx - mw / 2.0,
+                status_cy,
+                msg,
+                fs,
+                Weight::NORMAL,
+                pal.muted,
+            );
+        }
+        LockStatus::Error(msg) => {
+            let msg = truncate_to_width(renderer, cfg, msg, fs, Weight::NORMAL, wf * 0.8);
+            let mw = measure(renderer, cfg, &msg, fs, Weight::NORMAL);
+            text(
+                renderer,
+                cfg,
+                cx - mw / 2.0,
+                status_cy,
+                &msg,
+                fs,
+                Weight::NORMAL,
+                pal.urgent,
+            );
+        }
+    }
+
+    // ----- Power menu (top right, under the power button) -----
+    if let Some(selected) = ui.power_menu {
+        let menu_w = 214.0 * s;
+        let row_h = 38.0 * s;
+        let pad = 6.0 * s;
+        let menu_h = pad * 2.0 + row_h * LOCK_POWER_ITEMS.len() as f32;
+        let menu_x = (wf - 12.0 * s - menu_w).max(8.0);
+        let menu_y = bar_h + 8.0 * s;
+        let radius = 8.0 * s;
+        renderer.fill_round_rect(
+            menu_x,
+            menu_y,
+            menu_w,
+            menu_h,
+            radius,
+            Rgba::rgb(pal.bg.r, pal.bg.g, pal.bg.b),
+        );
+        renderer.stroke_round_rect(menu_x, menu_y, menu_w, menu_h, radius, 1.0, pal.border);
+        let sel = selected.min(LOCK_POWER_ITEMS.len() - 1);
+        for (i, (key, label, icon)) in LOCK_POWER_ITEMS.iter().enumerate() {
+            let y = menu_y + pad + i as f32 * row_h;
+            let cy = y + row_h / 2.0;
+            let is_sel = i == sel;
+            let color = if is_sel {
+                renderer.fill_round_rect(
+                    menu_x + 4.0,
+                    y + 1.0,
+                    menu_w - 8.0,
+                    row_h - 2.0,
+                    6.0 * s,
+                    pal.accent,
+                );
+                on_color(pal)
+            } else {
+                pal.fg
+            };
+            let weight = if is_sel { Weight::BOLD } else { Weight::NORMAL };
+            text(
+                renderer,
+                cfg,
+                menu_x + 14.0 * s,
+                cy,
+                icon,
+                fs,
+                weight,
+                color,
+            );
+            text(
+                renderer,
+                cfg,
+                menu_x + 40.0 * s,
+                cy,
+                label,
+                fs,
+                weight,
+                color,
+            );
+            hits.push(Hit {
+                x: menu_x + 4.0,
+                y,
+                w: menu_w - 8.0,
+                h: row_h,
+                actions: HitActions {
+                    click: Some(Action::LockPowerCommand(lock_power_command(cfg, key))),
+                    ..Default::default()
+                },
+            });
+        }
+    }
+
+    // Background hit last: clicking empty space dismisses the power menu.
+    hits.push(Hit {
+        x: 0.0,
+        y: 0.0,
+        w: wf,
+        h: hf,
+        actions: HitActions {
+            click: Some(Action::LockBackground),
+            ..Default::default()
+        },
+    });
+
+    hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ui() -> LockUi {
+        LockUi::new("fernando".into(), "Luis Fernando Gutierrez Arellano".into())
+    }
+
+    #[test]
+    fn typing_and_errors_reset_cleanly() {
+        let mut ui = test_ui();
+        ui.type_char('a');
+        ui.type_char('b');
+        assert_eq!(ui.password, "ab");
+        ui.backspace();
+        assert_eq!(ui.password, "a");
+        ui.status = LockStatus::Error("Contraseña incorrecta".into());
+        ui.type_char('x');
+        assert_eq!(ui.status, LockStatus::Idle);
+        assert_eq!(ui.password, "ax");
+        ui.status = LockStatus::Error("x".into());
+        ui.backspace();
+        assert_eq!(ui.status, LockStatus::Idle);
+    }
+
+    #[test]
+    fn identity_and_clock_are_non_empty() {
+        let (user, full) = user_identity();
+        assert!(!user.is_empty());
+        assert!(!full.is_empty());
+        let clock = current_clock_text();
+        assert!(clock.contains(':'));
+    }
+
+    #[test]
+    fn lock_screen_has_all_hits() {
+        let cfg = Config::default();
+        let mut r = Renderer::new(&cfg.bar.font, &cfg.bar.icon_font);
+        r.resize(1920, 1080);
+        let mut ui = test_ui();
+        let hits = draw_lock_screen(&mut r, &cfg, &ui, 1920, 1080, false);
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h.actions.click, Some(Action::LockSubmit)))
+        );
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h.actions.click, Some(Action::LockPowerMenu)))
+        );
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h.actions.click, Some(Action::LockBackground)))
+        );
+
+        // Power menu entries appear with their commands.
+        ui.power_menu = Some(1);
+        let hits = draw_lock_screen(&mut r, &cfg, &ui, 1920, 1080, false);
+        let cmds: Vec<String> = hits
+            .iter()
+            .filter_map(|h| match &h.actions.click {
+                Some(Action::LockPowerCommand(c)) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![
+                "systemctl suspend",
+                "systemctl reboot",
+                "systemctl poweroff"
+            ]
+        );
+
+        // Works at other output sizes (1440x900 with scaling down).
+        r.resize(1440, 900);
+        ui.password = "secret".into();
+        ui.status = LockStatus::Error("Contraseña incorrecta".into());
+        let hits = draw_lock_screen(&mut r, &cfg, &ui, 1440, 900, false);
+        assert_eq!(
+            hits.iter()
+                .filter(|h| matches!(h.actions.click, Some(Action::LockSubmit)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn wallpaper_is_darkened_and_cover_scaled() {
+        let mut src = Pixmap::new(8, 8).unwrap();
+        src.fill(tiny_skia::Color::WHITE);
+        let png = src.encode_png().unwrap();
+        let path = std::env::temp_dir().join(format!("happy-shell-wp-{}.png", std::process::id()));
+        std::fs::write(&path, &png).unwrap();
+        let out = load_wallpaper(path.to_string_lossy().as_ref(), 64, 36).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!((out.width(), out.height()), (64, 36));
+        let px = out.pixel(32, 18).unwrap();
+        // White dimmed by 42% => ~148 on every channel.
+        assert!((px.red() as i32 - 148).abs() <= 4, "red={}", px.red());
+        assert_eq!(px.red(), px.green());
+        assert_eq!(px.green(), px.blue());
+        assert!(load_wallpaper("/nonexistent/x.png", 64, 36).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn preview_lock_screen_png() {
+        let cfg = Config::load(None).unwrap_or_default();
+        let (w, h) = (1920u32, 1080u32);
+        let mut r = Renderer::new(&cfg.bar.font, &cfg.bar.icon_font);
+        r.resize(w, h);
+        let bg = cfg
+            .lock
+            .background
+            .as_deref()
+            .and_then(|p| load_wallpaper(p, w, h));
+        let has_bg = bg.is_some();
+        if let Some(bg) = &bg {
+            r.draw_pixmap(bg, 0, 0);
+        }
+        let mut ui = LockUi::new("fernando".into(), user_identity().1);
+        ui.password = "secreto".into();
+        let hits = draw_lock_screen(&mut r, &cfg, &ui, w, h, has_bg);
+        assert!(!hits.is_empty());
+        r.save_png("/tmp/opencode/lock-preview.png").unwrap();
+        let mut ui2 = LockUi::new("fernando".into(), user_identity().1);
+        ui2.status = LockStatus::Error("Contraseña incorrecta".into());
+        ui2.power_menu = Some(0);
+        r.resize(w, h);
+        if let Some(bg) = &bg {
+            r.draw_pixmap(bg, 0, 0);
+        }
+        draw_lock_screen(&mut r, &cfg, &ui2, w, h, has_bg);
+        r.save_png("/tmp/opencode/lock-preview-error.png").unwrap();
+    }
+}

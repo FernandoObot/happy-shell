@@ -353,6 +353,12 @@ impl Renderer {
         width
     }
 
+    #[cfg(test)]
+    pub fn save_png(&self, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.pixmap.save_png(path)?;
+        Ok(())
+    }
+
     /// Copy the pixmap into a wl_shm ARGB8888 (little-endian BGRA) buffer.
     pub fn copy_to_argb(&self, dst: &mut [u8]) {
         let src = self.pixmap.data();

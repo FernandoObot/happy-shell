@@ -29,6 +29,12 @@ oscuro y un solo color de acento.
 - **Notificaciones** — servidor `org.freedesktop.Notifications` propio con toasts apilados
   bajo la barra a la derecha. Si mako/dunst tiene el nombre, espera y toma el relevo cuando
   se detiene; no hay conflicto mientras conviven.
+- **Inicio / bloqueo de sesión** — pantalla tipo GNOME en nuestro estilo: fondo PNG atenuado,
+  barra superior con reloj y botón de energía (menú Suspender / Reiniciar / Apagar), avatar,
+  nombre completo y campo de contraseña con flecha. Usa `ext-session-lock-v1` y verifica la
+  contraseña con **PAM** (`libpam.so.0` cargada en tiempo de ejecución, sin cabeceras): se abre
+  con `happy-shell lock` / `Super+L` y sustituye a gtklock. Muestra errores ("Contraseña
+  incorrecta") y "Comprobando…" mientras autentica.
 - **Modo lectura** — botón en la barra (`󰌵`) que cicla entre **apagado** → **luz cálida**
   (gamma con azul reducido) → **blanco y negro** (desaturación nativa de niri vía
   `layer-rule`, en GPU) → apagado.
@@ -134,7 +140,8 @@ spawn-at-startup "happy-shell"
 
 // Atajos de ejemplo (el launcher también abre con el botón 󰍉 de la barra)
 Mod+Return hotkey-overlay-title="Lanzador: happy-shell" { spawn "happy-shell" "launcher"; }
-Mod+Shift+E hotkey-overlay-title="Energía: happy-shell" { spawn "happy-shell" "power"; }
+Mod+M hotkey-overlay-title="Energía: happy-shell" { spawn "happy-shell" "power"; }
+Super+L hotkey-overlay-title="Bloqueo de pantalla: happy-shell" { spawn "happy-shell" "lock"; }
 
 // Modo blanco y negro del botón de modo lectura (background-effect saturation 0)
 layer-rule {
@@ -165,7 +172,8 @@ existe; si no, se usan los valores por defecto. También puedes pasar `--config 
 happy-shell --print-config > ~/.config/happy-shell/config.kdl
 ```
 
-La config tiene tres bloques: `palette { ... }`, `bar { ... }` y `modules { <widget> { ... } }`.
+La config tiene cuatro bloques: `palette { ... }`, `bar { ... }`,
+`modules { <widget> { ... } }` y `lock { ... }` (pantalla de inicio/bloqueo).
 Ejemplo completo y comentado en [`config/config.kdl`](config/config.kdl).
 
 ```kdl
@@ -206,6 +214,11 @@ modules {
     }
     // ...
 }
+
+lock {
+    background "/ruta/a/fondo.png"   // PNG que se escala y oscurece; vacío = grafito
+    pam-service "login"              // servicio PAM para verificar la contraseña
+}
 ```
 
 ### Módulos disponibles
@@ -242,6 +255,7 @@ Una cadena vacía (`click ""`) desactiva la acción por defecto.
 | `happy-shell power` | abre/cierra el menú de energía |
 | `happy-shell calendar` | abre/cierra el calendario |
 | `happy-shell reading` | cicla el modo lectura (apagado → luz cálida → blanco y negro) |
+| `happy-shell lock` | bloquea la sesión (pantalla de inicio/bloqueo) |
 | `happy-shell close` | cierra cualquier popup |
 | `happy-shell --print-config` | imprime la config de ejemplo |
 | `happy-shell --config <ruta>` | usa otra config |
@@ -255,6 +269,9 @@ Teclado en los popups:
   `Inicio/Fin`, `Enter` para abrir, `Esc` para cerrar. Rueda del ratón para desplazar.
 - **Calendario**: `←`/`→` cambian de mes, `Esc` o clic en un día cierran.
 - **Energía**: `↑`/`↓` eligen, `Enter` ejecuta, `Esc` cierra.
+- **Bloqueo / inicio de sesión**: escribe la contraseña, `Enter` o la flecha morada
+  desbloquean; el botón de energía (arriba a la derecha) abre el menú de energía con
+  `↑`/`↓`/`Enter`/`Esc` o clic.
 - **Menú de bandeja**: clic en un icono con menú lo abre; clic en una entrada ejecuta su
   acción (`Event "clicked"`), clic en una entrada con flecha entra al submenú, `←` o
   `Retroceso` o la fila «atrás» vuelven al nivel anterior, `Esc` cierra.
@@ -278,7 +295,9 @@ Medido en release con dos monitores (1440×900 + 1920×1080) y todos los widgets
 ```
 src/
 ├── main.rs            # bucle de eventos (calloop + Wayland + canales + tick de 1 s)
-├── app.rs             # estado Wayland: superficies, teclado/ratón, overlays, acciones, gamma
+├── app.rs             # estado Wayland: superficies, teclado/ratón, overlays, acciones, gamma, lock
+├── lock.rs            # UI de inicio/bloqueo tipo GNOME (wallpaper, avatar, campo, energía)
+├── pam.rs             # autenticación PAM vía dlopen(libpam.so.0) sin cabeceras
 ├── bar.rs             # layout de la barra, widgets, gauges, separadores y zonas clicables
 ├── popup.rs           # launcher (cuadrícula), calendario, menú de energía y toasts
 ├── launcher.rs        # parseo de .desktop, filtrado y lanzamiento de apps
@@ -310,8 +329,10 @@ Dependencias principales: `smithay-client-toolkit`, `calloop`, `tiny-skia`, `cos
 - [x] **Fase 3** — popups propios con teclado y ratón: launcher en cuadrícula de iconos,
   calendario, menú de energía, notificaciones D-Bus, modo lectura en 3 estados e IPC.
 - [x] **Fase 4** — script `install.sh` y documentación.
-- [ ] **Ideas futuras** — tooltips hover, lockscreen (ext-session-lock + PAM),
-  más popups (volumen, red, bluetooth).
+- [x] **Fase 5** — pantalla de inicio/bloqueo tipo GNOME con `ext-session-lock-v1` y PAM
+  (`happy-shell lock`, `Super+L`).
+- [ ] **Fase 5b** — greeter de arranque real con greetd (sustituir GDM).
+- [ ] **Ideas futuras** — tooltips hover, más popups (volumen, red, bluetooth).
 
 ## Créditos
 

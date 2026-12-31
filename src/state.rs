@@ -176,7 +176,7 @@ impl Widgets {
             Update::Mpris(v) => replace(&mut self.mpris, v),
             Update::Tray(v) => replace(&mut self.tray, v),
             Update::Notifications(v) => replace(&mut self.notifications, v),
-            Update::AppIcons(_) | Update::TrayMenu(_) => false,
+            Update::AppIcons(_) | Update::TrayMenu(_) | Update::LockAuth(_) => false,
         }
     }
 }
@@ -203,4 +203,6 @@ pub enum Update {
     AppIcons(Vec<(String, Option<Arc<Pixmap>>)>),
     /// Fetched DBusMenu of a tray item, ready to be shown.
     TrayMenu(Box<MenuTree>),
+    /// Result of a PAM authentication attempt from the lock screen.
+    LockAuth(Result<(), String>),
 }

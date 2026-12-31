@@ -171,3 +171,11 @@ modules {
         // logout "niri msg action quit -s"
     }
 }
+
+// Pantalla de inicio / bloqueo (Super+L o "happy-shell lock")
+lock {
+    // Fondo PNG (se escala y oscurece); vacío o ausente = fondo grafito.
+    background ""
+    // Servicio PAM usado para verificar la contraseña (en Debian: "login").
+    pam-service "login"
+}

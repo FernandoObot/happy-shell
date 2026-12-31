@@ -275,12 +275,31 @@ impl WidgetCfg {
     }
 }
 
+/// Options for the login / lock screen.
+#[derive(Debug, Clone)]
+pub struct LockConfig {
+    /// PNG wallpaper for the lock screen; None = graphite backdrop.
+    pub background: Option<String>,
+    /// PAM service used to verify the password.
+    pub pam_service: String,
+}
+
+impl Default for LockConfig {
+    fn default() -> Self {
+        Self {
+            background: None,
+            pam_service: "login".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub palette: Palette,
     pub bar: BarConfig,
     /// Per-widget options, keyed by module name.
     pub widgets: HashMap<String, WidgetCfg>,
+    pub lock: LockConfig,
 }
 
 impl Config {
@@ -343,8 +362,23 @@ impl Config {
         if let Some(node) = doc.get("modules") {
             apply_modules(&mut cfg.widgets, node)?;
         }
+        if let Some(node) = doc.get("lock") {
+            apply_lock(&mut cfg.lock, node)?;
+        }
         Ok(cfg)
     }
+}
+
+fn apply_lock(lock: &mut LockConfig, node: &KdlNode) -> Result<()> {
+    if let Some(v) = string_entry(node, "background")? {
+        lock.background = (!v.trim().is_empty()).then_some(v);
+    }
+    if let Some(v) = string_entry(node, "pam-service")? {
+        if !v.trim().is_empty() {
+            lock.pam_service = v;
+        }
+    }
+    Ok(())
 }
 
 fn apply_palette(pal: &mut Palette, node: &KdlNode) -> Result<()> {
@@ -707,6 +741,19 @@ mod tests {
         assert!(defaults.has_module("cpu"));
         assert!(defaults.has_module("tray"));
         assert!(Config::parse("bar { separator \"nope\" }").is_err());
+    }
+
+    #[test]
+    fn parses_lock_options() {
+        let cfg = Config::parse(r##"lock { background "/tmp/wall.png"; pam-service "gtklock" }"##)
+            .unwrap();
+        assert_eq!(cfg.lock.background.as_deref(), Some("/tmp/wall.png"));
+        assert_eq!(cfg.lock.pam_service, "gtklock");
+        let defaults = Config::default();
+        assert!(defaults.lock.background.is_none());
+        assert_eq!(defaults.lock.pam_service, "login");
+        let empty = Config::parse("lock { background \"\" }").unwrap();
+        assert!(empty.lock.background.is_none());
     }
 
     #[test]

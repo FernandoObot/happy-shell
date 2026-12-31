@@ -141,7 +141,8 @@ Para usarlo como shell en niri, añade a ~/.config/niri/config.kdl:
 
     spawn-at-startup "happy-shell"
     Mod+Return hotkey-overlay-title="Lanzador: happy-shell" { spawn "happy-shell" "launcher"; }
-    Mod+Shift+E hotkey-overlay-title="Energía: happy-shell" { spawn "happy-shell" "power"; }
+    Mod+M hotkey-overlay-title="Energía: happy-shell" { spawn "happy-shell" "power"; }
+    Super+L hotkey-overlay-title="Bloqueo de pantalla: happy-shell" { spawn "happy-shell" "lock"; }
 
     // Modo blanco y negro del botón de modo lectura:
     layer-rule {

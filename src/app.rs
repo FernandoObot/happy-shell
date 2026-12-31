@@ -31,6 +31,10 @@ use smithay_client_toolkit::{
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
     },
+    session_lock::{
+        SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface,
+        SessionLockSurfaceConfigure,
+    },
     shell::{
         WaylandSurface,
         wlr_layer::{
@@ -48,7 +52,9 @@ use tiny_skia::Pixmap;
 use crate::bar::{self, Action, Hit, PopupRequest, TrayMethod};
 use crate::config::Config;
 use crate::launcher;
+use crate::lock::{self, LockStatus, LockUi};
 use crate::niri::{self, NiriState};
+use crate::pam;
 use crate::popup::{self, CalendarState, LauncherState, PowerState};
 use crate::render::Renderer;
 use crate::services::{self, sys};
@@ -102,6 +108,27 @@ struct TrayMenuState {
     top: i32,
 }
 
+/// One lock surface per output (ext-session-lock).
+struct LockSurface {
+    output: wl_output::WlOutput,
+    surface: SessionLockSurface,
+    width: u32,
+    height: u32,
+    configured: bool,
+    pool: Option<SlotPool>,
+    pool_width: u32,
+    /// Pre-rendered dimmed wallpaper for this output.
+    bg: Option<Pixmap>,
+    bg_loaded: bool,
+    hits: Vec<Hit>,
+}
+
+struct LockState {
+    session_lock: SessionLock,
+    surfaces: Vec<LockSurface>,
+    ui: LockUi,
+}
+
 enum PopupKind {
     Calendar(CalendarState),
     Launcher(LauncherState),
@@ -133,6 +160,9 @@ pub struct App {
     seat_state: SeatState,
     output_state: OutputState,
     shm: Shm,
+    session_lock_state: SessionLockState,
+    /// Active login / lock screen.
+    lock: Option<LockState>,
 
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -181,6 +211,7 @@ impl App {
         shm: Shm,
         seat_state: SeatState,
         output_state: OutputState,
+        session_lock_state: SessionLockState,
         gamma_manager: GlobalProxy<ZwlrGammaControlManagerV1>,
         config: Config,
         renderer: Renderer,
@@ -195,6 +226,8 @@ impl App {
             seat_state,
             output_state,
             shm,
+            session_lock_state,
+            lock: None,
             pointer: None,
             keyboard: None,
             modifiers: Modifiers::default(),
@@ -250,6 +283,20 @@ impl App {
                     self.open_tray_menu(*tree, screen_x);
                 }
             }
+            Update::LockAuth(result) => {
+                if self.lock.is_some() {
+                    match result {
+                        Ok(()) => self.unlock_session(),
+                        Err(msg) => {
+                            if let Some(state) = self.lock.as_mut() {
+                                state.ui.status = LockStatus::Error(msg);
+                                state.ui.password.clear();
+                            }
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
             other => {
                 let is_notifications = matches!(other, Update::Notifications(_));
                 if self.widgets.apply(other) {
@@ -278,6 +325,14 @@ impl App {
 
     /// Called once per second: clock + cheap /proc and /sys metrics.
     pub fn on_tick(&mut self) {
+        if self.lock.is_some() {
+            if let Some(state) = self.lock.as_mut() {
+                if state.ui.refresh_clock() {
+                    self.dirty = true;
+                }
+            }
+            return;
+        }
         let text = Local::now()
             .format(&self.config.bar.clock_format)
             .to_string();
@@ -301,6 +356,7 @@ impl App {
                 self.set_reading_mode(next);
             }
             "close" => self.close_popup(),
+            "lock" => self.lock_session(),
             _ => {}
         }
         self.redraw_if_dirty();
@@ -661,6 +717,213 @@ impl App {
         self.dirty = true;
     }
 
+    // -----------------------------------------------------------------------
+    // Login / lock screen (ext-session-lock + PAM)
+    // -----------------------------------------------------------------------
+
+    fn lock_session(&mut self) {
+        if self.lock.is_some() {
+            return;
+        }
+        self.close_popup();
+        match self.session_lock_state.lock(&self.qh) {
+            Ok(session_lock) => {
+                let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+                let mut surfaces = Vec::new();
+                for output in outputs {
+                    let wl_surface = self.compositor_state.create_surface(&self.qh);
+                    let surface = session_lock.create_lock_surface(wl_surface, &output, &self.qh);
+                    surfaces.push(LockSurface {
+                        output,
+                        surface,
+                        width: 0,
+                        height: 0,
+                        configured: false,
+                        pool: None,
+                        pool_width: 0,
+                        bg: None,
+                        bg_loaded: false,
+                        hits: Vec::new(),
+                    });
+                }
+                let (username, full_name) = lock::user_identity();
+                self.lock = Some(LockState {
+                    session_lock,
+                    surfaces,
+                    ui: LockUi::new(username, full_name),
+                });
+                self.dirty = true;
+                let _ = self.conn.flush();
+            }
+            Err(err) => eprintln!("happy-shell: session lock unavailable: {err}"),
+        }
+    }
+
+    fn unlock_session(&mut self) {
+        if let Some(state) = self.lock.take() {
+            state.session_lock.unlock();
+            let _ = self.conn.flush();
+            self.dirty = true;
+        }
+    }
+
+    fn submit_lock_password(&mut self) {
+        let Some(state) = self.lock.as_mut() else {
+            return;
+        };
+        if state.ui.password.is_empty() || state.ui.status == LockStatus::Checking {
+            return;
+        }
+        state.ui.status = LockStatus::Checking;
+        let password = std::mem::take(&mut state.ui.password);
+        let user = state.ui.username.clone();
+        let service = self.config.lock.pam_service.clone();
+        let tx = self.update_tx.clone();
+        self.dirty = true;
+        let _ = std::thread::Builder::new()
+            .name("pam-auth".into())
+            .spawn(move || {
+                let result = pam::authenticate(&service, &user, &password);
+                if let Some(tx) = tx {
+                    let _ = tx.send(Update::LockAuth(result));
+                }
+            });
+    }
+
+    fn on_lock_key(&mut self, event: KeyEvent) {
+        enum Op {
+            None,
+            Submit,
+            Power(String),
+        }
+        let mut op = Op::None;
+        let mut changed = false;
+        if let Some(state) = self.lock.as_mut() {
+            let ui = &mut state.ui;
+            if let Some(sel) = ui.power_menu {
+                match event.keysym {
+                    Keysym::Escape => {
+                        ui.power_menu = None;
+                        changed = true;
+                    }
+                    Keysym::Up => {
+                        ui.power_menu = Some(sel.saturating_sub(1));
+                        changed = true;
+                    }
+                    Keysym::Down => {
+                        ui.power_menu = Some((sel + 1).min(lock::LOCK_POWER_ITEMS.len() - 1));
+                        changed = true;
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        let key =
+                            lock::LOCK_POWER_ITEMS[sel.min(lock::LOCK_POWER_ITEMS.len() - 1)].0;
+                        op = Op::Power(lock::lock_power_command(&self.config, key));
+                    }
+                    _ => {}
+                }
+            } else {
+                let ctrl_alt = self.modifiers.ctrl || self.modifiers.alt || self.modifiers.logo;
+                match event.keysym {
+                    Keysym::Return | Keysym::KP_Enter => op = Op::Submit,
+                    Keysym::BackSpace => {
+                        ui.backspace();
+                        changed = true;
+                    }
+                    _ if !ctrl_alt => {
+                        if let Some(text) = &event.utf8 {
+                            for c in text.chars() {
+                                if !c.is_control() {
+                                    ui.type_char(c);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+        match op {
+            Op::None => {}
+            Op::Submit => self.submit_lock_password(),
+            Op::Power(cmd) => run_detached(&cmd),
+        }
+    }
+
+    /// Draw the lock screen on every configured lock surface.
+    fn draw_lock(&mut self) -> bool {
+        let Some(state) = self.lock.as_mut() else {
+            return true;
+        };
+        let bg_path = self.config.lock.background.clone();
+        let LockState { surfaces, ui, .. } = state;
+        let mut all_ok = true;
+        for s in surfaces.iter_mut() {
+            if !s.configured || s.width == 0 || s.height == 0 {
+                continue;
+            }
+            let (w, h) = (s.width, s.height);
+            if !s.bg_loaded {
+                s.bg_loaded = true;
+                if let Some(path) = &bg_path {
+                    s.bg = lock::load_wallpaper(path, w, h);
+                }
+            }
+            self.renderer.resize(w, h);
+            let has_bg = s.bg.is_some();
+            if let Some(bg) = &s.bg {
+                self.renderer.draw_pixmap(bg, 0, 0);
+            }
+            let hits = lock::draw_lock_screen(&mut self.renderer, &self.config, ui, w, h, has_bg);
+            s.hits = hits;
+
+            if s.pool.is_none() || s.pool_width != w {
+                let len = w as usize * h as usize * 4;
+                match SlotPool::new(len, &self.shm) {
+                    Ok(pool) => {
+                        s.pool = Some(pool);
+                        s.pool_width = w;
+                    }
+                    Err(err) => {
+                        eprintln!("happy-shell: lock pool: {err}");
+                        all_ok = false;
+                        continue;
+                    }
+                }
+            }
+            let stride = (w * 4) as i32;
+            let Some(pool) = s.pool.as_mut() else {
+                all_ok = false;
+                continue;
+            };
+            let (buffer, canvas) =
+                match pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("happy-shell: lock buffer: {err}");
+                        all_ok = false;
+                        continue;
+                    }
+                };
+            self.renderer.copy_to_argb(canvas);
+            let wl = s.surface.wl_surface();
+            wl.damage_buffer(0, 0, w as i32, h as i32);
+            if let Err(err) = buffer.attach_to(wl) {
+                eprintln!("happy-shell: lock attach: {err}");
+                all_ok = false;
+                continue;
+            }
+            wl.commit();
+        }
+        if let Err(err) = self.conn.flush() {
+            eprintln!("happy-shell: wayland flush failed: {err}");
+        }
+        all_ok
+    }
+
     fn sync_toasts(&mut self) {
         let count = self.widgets.notifications.len().min(popup::MAX_TOASTS);
         if count == 0 {
@@ -709,6 +972,10 @@ impl App {
     }
 
     fn on_key(&mut self, event: KeyEvent) {
+        if self.lock.is_some() {
+            self.on_lock_key(event);
+            return;
+        }
         let mut op = KeyOp::None;
         let mut changed = false;
         if let Some(popup) = self.popup.as_mut() {
@@ -879,6 +1146,31 @@ impl App {
                 if let Some(tx) = &self.update_tx {
                     services::tray::spawn_fetch_menu(service, path, tx.clone());
                 }
+            }
+            Action::LockSubmit => self.submit_lock_password(),
+            Action::LockBackground => {
+                if let Some(state) = self.lock.as_mut() {
+                    if state.ui.power_menu.take().is_some() {
+                        self.dirty = true;
+                    }
+                }
+            }
+            Action::LockPowerMenu => {
+                if let Some(state) = self.lock.as_mut() {
+                    state.ui.power_menu = if state.ui.power_menu.is_some() {
+                        None
+                    } else {
+                        Some(0)
+                    };
+                    self.dirty = true;
+                }
+            }
+            Action::LockPowerCommand(cmd) => {
+                if let Some(state) = self.lock.as_mut() {
+                    state.ui.power_menu = None;
+                }
+                self.dirty = true;
+                run_detached(&cmd);
             }
             Action::TrayMenuNavigate(id) => self.tray_menu_navigate(id),
             Action::TrayMenuClick(id) => {
@@ -1081,6 +1373,12 @@ impl App {
     /// Render and commit new frames for all dirty surfaces.
     pub fn redraw_if_dirty(&mut self) {
         if !self.dirty {
+            return;
+        }
+        if self.lock.is_some() {
+            if self.draw_lock() {
+                self.dirty = false;
+            }
             return;
         }
         let mut all_ok = true;
@@ -1324,6 +1622,50 @@ fn run_detached(cmd: &str) {
         .spawn()
     {
         eprintln!("happy-shell: failed to run {cmd:?}: {err}");
+    }
+}
+
+impl SessionLockHandler for App {
+    fn locked(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _session_lock: SessionLock) {}
+
+    fn finished(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _session_lock: SessionLock,
+    ) {
+        // The compositor refused the lock or ended it.
+        if self.lock.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        surface: SessionLockSurface,
+        configure: SessionLockSurfaceConfigure,
+        _serial: u32,
+    ) {
+        let wl = surface.wl_surface();
+        let (w, h) = configure.new_size;
+        let mut found = false;
+        if let Some(state) = self.lock.as_mut() {
+            if let Some(s) = state
+                .surfaces
+                .iter_mut()
+                .find(|s| s.surface.wl_surface() == wl)
+            {
+                s.width = w.max(1);
+                s.height = h.max(1);
+                s.configured = true;
+                found = true;
+            }
+        }
+        if found {
+            self.dirty = true;
+        }
     }
 }
 
@@ -1681,6 +2023,7 @@ impl PointerHandler for App {
             Bar(&'a BarSurface),
             Popup(&'a Popup),
             Toasts(&'a OverlaySurface),
+            Lock(&'a LockSurface),
         }
 
         let mut actions: Vec<Action> = Vec::new();
@@ -1706,6 +2049,14 @@ impl PointerHandler for App {
                     .as_ref()
                     .filter(|t| t.layer.wl_surface() == &event.surface)
                     .map(Target::Toasts)
+                    .or_else(|| {
+                        self.lock.as_ref().and_then(|l| {
+                            l.surfaces
+                                .iter()
+                                .find(|s| s.surface.wl_surface() == &event.surface)
+                                .map(Target::Lock)
+                        })
+                    })
             };
             let Some(target) = target else {
                 continue;
@@ -1714,6 +2065,7 @@ impl PointerHandler for App {
                 Target::Bar(b) => (b.hits.as_slice(), b.output.clone()),
                 Target::Popup(p) => (p.surface.hits.as_slice(), p.surface.output.clone()),
                 Target::Toasts(t) => (t.hits.as_slice(), t.output.clone()),
+                Target::Lock(s) => (s.hits.as_slice(), s.output.clone()),
             };
             if matches!(event.kind, PointerEventKind::Press { .. }) {
                 active_output = Some(output);
