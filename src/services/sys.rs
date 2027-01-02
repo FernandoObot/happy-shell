@@ -12,7 +12,6 @@ pub struct Poller {
     mem_cd: u32,
     temp_cd: u32,
     backlight_cd: u32,
-    battery_cd: u32,
 }
 
 impl Poller {
@@ -109,17 +108,13 @@ impl Poller {
             self.backlight_cd -= 1;
         }
 
-        // Battery (10 s).
-        if self.battery_cd == 0 {
-            let device = cfg.widget("battery").s_or("device", "BAT0");
-            let battery = read_battery(&device);
-            if sys.battery != battery {
-                sys.battery = battery;
-                changed = true;
-            }
-            self.battery_cd = 10;
-        } else {
-            self.battery_cd -= 1;
+        // Battery: read every tick (1 s) so charger plug/unplug and low
+        // battery warnings appear promptly in the OSD.
+        let device = cfg.widget("battery").s_or("device", "BAT0");
+        let battery = read_battery(&device);
+        if sys.battery != battery {
+            sys.battery = battery;
+            changed = true;
         }
 
         changed

@@ -152,6 +152,95 @@ pub struct NotifView {
     pub body: String,
 }
 
+/// Battery OSD events triggered by state transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryEvent {
+    Low,
+    Critical,
+    Connected,
+    Disconnected,
+}
+
+/// Edge detector for battery OSD popups. Keeps the last charger state and
+/// whether the low/critical warnings already fired during this discharge.
+#[derive(Debug, Default)]
+pub struct BatteryWatch {
+    seen: bool,
+    plugged: Option<bool>,
+    low_warned: bool,
+    crit_warned: bool,
+}
+
+impl BatteryWatch {
+    fn plugged(status: BatteryStatus) -> Option<bool> {
+        match status {
+            BatteryStatus::Charging | BatteryStatus::Full | BatteryStatus::NotCharging => {
+                Some(true)
+            }
+            BatteryStatus::Discharging => Some(false),
+            BatteryStatus::Unknown => None,
+        }
+    }
+
+    /// Feed the latest battery state. Returns an event to show in the OSD:
+    /// charger connected/disconnected on transitions, and Low/Critical once
+    /// per discharge when crossing `warning` / `critical` while discharging.
+    pub fn update(
+        &mut self,
+        battery: &BatteryState,
+        warning: u8,
+        critical: u8,
+    ) -> Option<BatteryEvent> {
+        if !battery.present {
+            self.seen = false;
+            return None;
+        }
+        let warning = warning.clamp(1, 100);
+        let critical = critical.min(warning);
+        let plugged = Self::plugged(battery.status);
+        let mut event = None;
+
+        if !self.seen {
+            self.seen = true;
+            self.plugged = plugged;
+            self.low_warned = false;
+            self.crit_warned = false;
+        } else {
+            let prev = self.plugged;
+            self.plugged = plugged;
+            if let (Some(was), Some(now)) = (prev, plugged) {
+                if was != now {
+                    event = Some(if now {
+                        BatteryEvent::Connected
+                    } else {
+                        BatteryEvent::Disconnected
+                    });
+                }
+            }
+        }
+
+        if battery.status == BatteryStatus::Discharging {
+            if battery.capacity > warning {
+                self.low_warned = false;
+                self.crit_warned = false;
+            } else if battery.capacity <= critical {
+                if !self.crit_warned {
+                    self.crit_warned = true;
+                    self.low_warned = true;
+                    event = Some(BatteryEvent::Critical);
+                }
+            } else if battery.capacity <= warning && !self.low_warned {
+                self.low_warned = true;
+                event = Some(BatteryEvent::Low);
+            }
+        } else {
+            self.low_warned = false;
+            self.crit_warned = false;
+        }
+        event
+    }
+}
+
 /// Everything the bar widgets render from.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Widgets {
@@ -210,4 +299,58 @@ pub enum Update {
     LockAuth(Result<(), String>),
     /// Hide the bottom OSD if it is still showing this generation.
     OsdExpire(u64),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_watch_emits_low_critical_and_charger_events() {
+        let mut w = BatteryWatch::default();
+        let mut bat = BatteryState {
+            present: true,
+            capacity: 25,
+            status: BatteryStatus::Discharging,
+            minutes_left: None,
+        };
+        // Baseline already low: warns once.
+        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Low));
+        assert_eq!(w.update(&bat, 30, 20), None);
+        bat.capacity = 24;
+        assert_eq!(w.update(&bat, 30, 20), None);
+        // Crossing critical emits critical once.
+        bat.capacity = 20;
+        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Critical));
+        bat.capacity = 19;
+        assert_eq!(w.update(&bat, 30, 20), None);
+        // Plugging emits Connected and resets the warnings.
+        bat.status = BatteryStatus::Charging;
+        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Connected));
+        assert_eq!(w.update(&bat, 30, 20), None);
+        bat.capacity = 50;
+        assert_eq!(w.update(&bat, 30, 20), None);
+        // Unplugging emits Disconnected.
+        bat.status = BatteryStatus::Discharging;
+        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Disconnected));
+        // Above warning: no low popup; crossing warning later emits again.
+        bat.capacity = 35;
+        assert_eq!(w.update(&bat, 30, 20), None);
+        bat.capacity = 30;
+        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Low));
+        bat.capacity = 29;
+        assert_eq!(w.update(&bat, 30, 20), None);
+        // Full / NotCharging count as plugged.
+        bat.capacity = 100;
+        bat.status = BatteryStatus::Full;
+        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Connected));
+        bat.capacity = 80;
+        bat.status = BatteryStatus::NotCharging;
+        assert_eq!(w.update(&bat, 30, 20), None);
+        bat.status = BatteryStatus::Discharging;
+        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Disconnected));
+        // No battery: silent and resets baseline.
+        bat.present = false;
+        assert_eq!(w.update(&bat, 30, 20), None);
+    }
 }

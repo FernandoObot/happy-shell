@@ -60,7 +60,7 @@ use crate::pam;
 use crate::popup::{self, CalendarState, LauncherState, PowerState};
 use crate::render::Renderer;
 use crate::services::{self, sys};
-use crate::state::{MenuTree, ReadingMode, Update, Widgets};
+use crate::state::{BatteryWatch, MenuTree, ReadingMode, Update, Widgets};
 use crate::wallpaper;
 
 const BTN_LEFT: u32 = 0x110;
@@ -241,6 +241,8 @@ pub struct App {
     last_clock: String,
     widgets: Widgets,
     sys_poller: sys::Poller,
+    /// Edge detector for battery OSD popups (low/critical, charger events).
+    battery_watch: BatteryWatch,
     /// Wakes the polling services (bluetooth, network, mpris) right after a click.
     refreshers: Vec<std::sync::mpsc::Sender<()>>,
     /// Last skwd-wall state mirrored into the greeter snapshot (mtime stamp).
@@ -305,6 +307,7 @@ impl App {
             last_clock,
             widgets: Widgets::default(),
             sys_poller: sys::Poller::default(),
+            battery_watch: BatteryWatch::default(),
             refreshers: Vec::new(),
             greeter_sync_stamp: None,
             greeter_sync_busy: Arc::new(AtomicBool::new(false)),
@@ -432,6 +435,7 @@ impl App {
             self.last_clock = text;
             self.dirty = true;
         }
+        let prev_battery = self.widgets.sys.battery.clone();
         let prev_backlight = self.widgets.sys.backlight_percent;
         if self.sys_poller.poll(&mut self.widgets.sys, &self.config) {
             // Backlight changed outside happy-shell (e.g. external tool):
@@ -440,6 +444,26 @@ impl App {
             if let (Some(old), Some(new)) = (prev_backlight, self.widgets.sys.backlight_percent) {
                 if old != new {
                     self.show_osd(popup::OsdKind::Brightness, new, false);
+                }
+            }
+            // Battery low/critical warnings and charger plug/unplug events.
+            if prev_battery != self.widgets.sys.battery {
+                let warning = self
+                    .config
+                    .widget("battery")
+                    .i_or("warning", 30)
+                    .clamp(1, 100) as u8;
+                let critical = self
+                    .config
+                    .widget("battery")
+                    .i_or("critical", 20)
+                    .clamp(0, warning as i64) as u8;
+                let capacity = self.widgets.sys.battery.capacity;
+                if let Some(event) =
+                    self.battery_watch
+                        .update(&self.widgets.sys.battery, warning, critical)
+                {
+                    self.show_osd(popup::OsdKind::Battery(event), capacity, false);
                 }
             }
             self.dirty = true;

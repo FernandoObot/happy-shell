@@ -9,7 +9,7 @@ use crate::bar::{Action, Hit, HitActions};
 use crate::config::{Config, Palette, Rgba};
 use crate::launcher::{self, AppEntry};
 use crate::render::Renderer;
-use crate::state::{MenuNode, MenuTree, NotifView};
+use crate::state::{BatteryEvent, MenuNode, MenuTree, NotifView};
 
 pub const CALENDAR_W: u32 = 300;
 pub const CALENDAR_H: u32 = 300;
@@ -1074,20 +1074,32 @@ pub const OSD_BOTTOM: i32 = 72;
 pub enum OsdKind {
     Volume,
     Brightness,
+    Battery(BatteryEvent),
 }
 
-/// Amber colour used for over-amplified volume (> 100 %) and high
-/// brightness (> 60 %, where it can be harsh/damaging).
+/// Amber colour used for over-amplified volume (> 100 %), high brightness
+/// (> 60 %, where it can be harsh/damaging) and low-battery warnings.
 const OVER_VOLUME: Rgba = Rgba::rgb(0xff, 0x9f, 0x43);
+/// Red used for critical battery.
+const BATTERY_DANGER: Rgba = Rgba::rgb(0xff, 0x5c, 0x6c);
 /// Brightness above this percentage is drawn in amber as a warning.
 pub const BRIGHTNESS_WARN: u8 = 60;
 
 const OSD_VOL_ICONS: [&str; 3] = ["󰕿", "󰖀", "󰕾"];
 const OSD_BL_ICONS: [&str; 7] = ["󰃚", "󰃛", "󰃜", "󰃝", "󰃞", "󰃟", "󰃠"];
+const OSD_BATT_ICONS: [&str; 11] = ["󰂎", "󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"];
 
-/// Draw the volume/brightness OSD card. Volume uses a 0–200 % scale with a
-/// subtle 100 % tick at the midpoint; anything above 100 % is drawn in the
-/// amber over-amplification colour instead of the accent.
+fn osd_battery_icon(capacity: u8) -> &'static str {
+    let idx = ((capacity as usize * OSD_BATT_ICONS.len()) / 100).min(OSD_BATT_ICONS.len() - 1);
+    OSD_BATT_ICONS[idx]
+}
+
+/// Draw the bottom OSD card (volume, brightness or battery event).
+///
+/// - Volume: 0–200 % scale, 100 % midpoint tick; >100 % is amber.
+/// - Brightness: 0–100 % scale, 60 % tick; >60 % is amber.
+/// - Battery: connected (green), disconnected (accent), low (amber), critical
+///   (red); bar shows the charge level.
 pub fn draw_osd(
     renderer: &mut Renderer,
     cfg: &Config,
@@ -1103,11 +1115,22 @@ pub fn draw_osd(
     let (px, py) = (2.0f32, 2.0f32);
     let (pw, ph) = (wf - 4.0, hf - 4.0);
     renderer.fill_round_rect(px, py, pw, ph, 18.0, pal.bg);
-    let over_volume = kind == OsdKind::Volume && !muted && value > 100;
-    let over_brightness = kind == OsdKind::Brightness && value > BRIGHTNESS_WARN;
-    let over = over_volume || over_brightness;
-    let border_col = if over {
-        pal.border.lerp(OVER_VOLUME, 0.5)
+
+    let alert_col = match kind {
+        OsdKind::Volume if !muted && value > 100 => Some(OVER_VOLUME),
+        OsdKind::Brightness if value > BRIGHTNESS_WARN => Some(OVER_VOLUME),
+        OsdKind::Battery(BatteryEvent::Low) => Some(OVER_VOLUME),
+        OsdKind::Battery(BatteryEvent::Critical) => Some(BATTERY_DANGER),
+        _ => None,
+    };
+    let accent_col = match kind {
+        OsdKind::Battery(BatteryEvent::Connected) => pal.ok,
+        _ => pal.accent,
+    };
+    let primary = alert_col.unwrap_or(accent_col);
+    let highlight = alert_col.is_some() || matches!(kind, OsdKind::Battery(_));
+    let border_col = if highlight {
+        pal.border.lerp(primary, 0.5)
     } else {
         pal.border
     };
@@ -1125,8 +1148,8 @@ pub fn draw_osd(
         bubble,
         bubble / 2.0,
         1.0,
-        if over {
-            OVER_VOLUME.with_alpha(160)
+        if highlight {
+            primary.with_alpha(160)
         } else {
             pal.border.with_alpha(160)
         },
@@ -1147,9 +1170,17 @@ pub fn draw_osd(
             let idx = ((value as usize * OSD_BL_ICONS.len()) / 100).min(OSD_BL_ICONS.len() - 1);
             (
                 OSD_BL_ICONS[idx],
-                if over_brightness { OVER_VOLUME } else { pal.fg },
+                if value > BRIGHTNESS_WARN {
+                    OVER_VOLUME
+                } else {
+                    pal.fg
+                },
             )
         }
+        OsdKind::Battery(BatteryEvent::Connected) => {
+            (if value >= 100 { "󰁹" } else { "󰂄" }, primary)
+        }
+        OsdKind::Battery(_) => (osd_battery_icon(value), primary),
     };
     let icon_size = 26.0f32;
     // Center by the glyph's actual ink bounds, not font metrics: sun/gear
@@ -1173,6 +1204,10 @@ pub fn draw_osd(
     let label = match kind {
         OsdKind::Volume => "Volumen",
         OsdKind::Brightness => "Brillo",
+        OsdKind::Battery(BatteryEvent::Connected) => "Cargador conectado",
+        OsdKind::Battery(BatteryEvent::Disconnected) => "Cargador desconectado",
+        OsdKind::Battery(BatteryEvent::Low) => "Batería baja",
+        OsdKind::Battery(BatteryEvent::Critical) => "Batería crítica",
     };
     renderer.draw_rich(
         x0,
@@ -1190,8 +1225,10 @@ pub fn draw_osd(
     };
     let value_col = if muted {
         pal.muted
-    } else if over {
-        OVER_VOLUME
+    } else if let Some(c) = alert_col {
+        c
+    } else if matches!(kind, OsdKind::Battery(_)) {
+        primary
     } else {
         pal.fg
     };
@@ -1268,6 +1305,13 @@ pub fn draw_osd(
                 bar_h + 6.0,
                 pal.fg.with_alpha(90),
             );
+        }
+        OsdKind::Battery(_) => {
+            let frac = (value as f32 / 100.0).clamp(0.0, 1.0);
+            let fw = bw * frac;
+            if fw > 0.0 {
+                renderer.fill_round_rect(x0, bar_y, fw, bar_h, bar_r(fw), primary);
+            }
         }
     }
 }
@@ -1649,5 +1693,35 @@ mod tests {
         let cy = (miny + maxy + 1) as f32 / 2.0;
         assert!((cx - 41.0).abs() <= 1.0, "icon x center {cx} vs 41");
         assert!((cy - 40.0).abs() <= 1.0, "icon y center {cy} vs 40");
+    }
+    #[test]
+    fn osd_battery_events_use_distinct_colors() {
+        let cfg = Config::default();
+        let mut r = Renderer::new(&cfg.bar.font, &cfg.bar.icon_font);
+        let (w, h) = (OSD_W, OSD_H);
+        let sample = |r: &Renderer, x: u32, y: u32| -> (u8, u8, u8) {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            r.copy_to_argb(&mut buf);
+            let i = ((y * w + x) * 4) as usize;
+            (buf[i + 2], buf[i + 1], buf[i])
+        };
+        // Bar: x0=80, bw=260, y=52. At 80% the fill reaches x=288.
+        let cases = [
+            (BatteryEvent::Connected, cfg.palette.ok),
+            (BatteryEvent::Disconnected, cfg.palette.accent),
+            (BatteryEvent::Low, Rgba::rgb(0xff, 0x9f, 0x43)),
+            (BatteryEvent::Critical, Rgba::rgb(0xff, 0x5c, 0x6c)),
+        ];
+        for (event, expected) in cases {
+            r.resize(w, h);
+            draw_osd(&mut r, &cfg, OsdKind::Battery(event), 80, false, w, h);
+            let c = sample(&r, 100, 52);
+            assert!(
+                (c.0 as i32 - expected.r as i32).abs() <= 2
+                    && (c.1 as i32 - expected.g as i32).abs() <= 2
+                    && (c.2 as i32 - expected.b as i32).abs() <= 2,
+                "{event:?}: got {c:?}, expected {expected:?}"
+            );
+        }
     }
 }
