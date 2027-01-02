@@ -1116,15 +1116,25 @@ pub fn draw_osd(
     let (pw, ph) = (wf - 4.0, hf - 4.0);
     renderer.fill_round_rect(px, py, pw, ph, 18.0, pal.bg);
 
+    let warning = cfg.widget("battery").i_or("warning", 20).clamp(1, 100) as u8;
+    let critical = cfg
+        .widget("battery")
+        .i_or("critical", 10)
+        .clamp(0, warning as i64) as u8;
     let alert_col = match kind {
         OsdKind::Volume if !muted && value > 100 => Some(OVER_VOLUME),
         OsdKind::Brightness if value > BRIGHTNESS_WARN => Some(OVER_VOLUME),
         OsdKind::Battery(BatteryEvent::Low) => Some(OVER_VOLUME),
         OsdKind::Battery(BatteryEvent::Critical) => Some(BATTERY_DANGER),
+        // Unplugged below the safe range keeps the warning colours; above it
+        // falls through to the neutral grey below.
+        OsdKind::Battery(BatteryEvent::Disconnected) if value <= critical => Some(BATTERY_DANGER),
+        OsdKind::Battery(BatteryEvent::Disconnected) if value <= warning => Some(OVER_VOLUME),
         _ => None,
     };
     let accent_col = match kind {
-        OsdKind::Battery(BatteryEvent::Connected) => pal.ok,
+        // Connected: accent purple. Unplugged with enough charge: palette grey.
+        OsdKind::Battery(BatteryEvent::Disconnected) => pal.muted,
         _ => pal.accent,
     };
     let primary = alert_col.unwrap_or(accent_col);
@@ -1707,20 +1717,33 @@ mod tests {
         };
         // Bar: x0=80, bw=260, y=52. At 80% the fill reaches x=288.
         let cases = [
-            (BatteryEvent::Connected, cfg.palette.ok),
-            (BatteryEvent::Disconnected, cfg.palette.accent),
-            (BatteryEvent::Low, Rgba::rgb(0xff, 0x9f, 0x43)),
-            (BatteryEvent::Critical, Rgba::rgb(0xff, 0x5c, 0x6c)),
+            (BatteryEvent::Connected, 80, 100, cfg.palette.accent),
+            (BatteryEvent::Disconnected, 80, 100, cfg.palette.muted),
+            (BatteryEvent::Low, 15, 90, Rgba::rgb(0xff, 0x9f, 0x43)),
+            (BatteryEvent::Critical, 5, 85, Rgba::rgb(0xff, 0x5c, 0x6c)),
+            // Unplugged inside the warning/critical range keeps warning colours.
+            (
+                BatteryEvent::Disconnected,
+                15,
+                90,
+                Rgba::rgb(0xff, 0x9f, 0x43),
+            ),
+            (
+                BatteryEvent::Disconnected,
+                5,
+                85,
+                Rgba::rgb(0xff, 0x5c, 0x6c),
+            ),
         ];
-        for (event, expected) in cases {
+        for (event, value, sx, expected) in cases {
             r.resize(w, h);
-            draw_osd(&mut r, &cfg, OsdKind::Battery(event), 80, false, w, h);
-            let c = sample(&r, 100, 52);
+            draw_osd(&mut r, &cfg, OsdKind::Battery(event), value, false, w, h);
+            let c = sample(&r, sx, 52);
             assert!(
                 (c.0 as i32 - expected.r as i32).abs() <= 2
                     && (c.1 as i32 - expected.g as i32).abs() <= 2
                     && (c.2 as i32 - expected.b as i32).abs() <= 2,
-                "{event:?}: got {c:?}, expected {expected:?}"
+                "{event:?} at {value}%: got {c:?}, expected {expected:?}"
             );
         }
     }

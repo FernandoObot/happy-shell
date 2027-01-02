@@ -268,8 +268,7 @@ impl Widgets {
             Update::AppIcons(_)
             | Update::TrayMenu(_)
             | Update::LockAuth(_)
-            | Update::OsdExpire(_)
-            | Update::BatteryChanged => false,
+            | Update::OsdExpire(_) => false,
         }
     }
 }
@@ -300,8 +299,6 @@ pub enum Update {
     LockAuth(Result<(), String>),
     /// Hide the bottom OSD if it is still showing this generation.
     OsdExpire(u64),
-    /// Kernel power_supply uevent: re-read battery state / show battery OSD.
-    BatteryChanged,
 }
 
 #[cfg(test)]

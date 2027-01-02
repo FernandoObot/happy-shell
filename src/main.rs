@@ -190,7 +190,6 @@ fn run(config_path: Option<&Path>) -> Result<()> {
     app.set_update_tx(update_tx.clone());
     let mut refreshers = Vec::new();
     services::audio::spawn(update_tx.clone());
-    services::sys::spawn_battery_events(update_tx.clone());
     refreshers.push(services::network::spawn(update_tx.clone()));
     refreshers.push(services::bluetooth::spawn(update_tx.clone()));
     refreshers.push(services::mpris::spawn(update_tx.clone()));

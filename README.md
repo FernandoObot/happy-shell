@@ -30,9 +30,11 @@ acento.
   ámbar (icono, porcentaje, borde y tramo de barra). En brillo, la escala es 0–100 % con
   marca en el 60 %: por encima de 60 % también pasa a ámbar como aviso. El mismo OSD avisa
   de **batería baja** (ámbar al llegar a `warning`, por defecto 20 %), **batería crítica**
-  (rojo al llegar a `critical`, por defecto 10 %), **cargador conectado** (verde) y
-  **cargador desconectado** (morado). La batería se actualiza por **eventos del kernel**
-  (`power_supply` uevent por netlink), con un respaldo cada 30 s; no se sondea cada segundo.
+  (rojo al llegar a `critical`, por defecto 10 %), **cargador conectado** (morado, color de
+  acento) y **cargador desconectado** (gris de la paleta si la batería está dentro del
+  umbral correcto; si está baja/crítica conserva ámbar/rojo). La batería se relee cada
+  segundo desde sysfs (unas lecturas minúsculas en caché, ~µs) para que la reacción sea
+  inmediata.
 - **Launcher** — cuadrícula de 5 columnas de iconos de aplicaciones con buscador, centrada
   en la pantalla. Filtra al escribir, se navega con flechas o rueda del ratón y se lanza con
   `Enter` o clic. Carga los iconos del tema (PNG o SVG con `rsvg-convert`).
@@ -404,7 +406,7 @@ greeter {
 | `reading` | botón de modo lectura en 3 estados (apagado → luz cálida → blanco y negro) |
 | `microphone` | mute del micrófono; clic para alternar |
 | `volume` | volumen del sink, mute y scroll ±5 % con tope 200 % (`wpctl -l 2.0`); OSD inferior (ámbar por encima del 100 %); clic: mute, clic derecho: pavucontrol |
-| `backlight`, `battery` | brillo y batería desde `/sys`; scroll en `backlight`: ±10 % con OSD (`brightnessctl`, ámbar por encima del 60 %); batería por eventos uevent (respaldo 30 s): OSD de baja (`warning` 20 %), crítica (`critical` 10 %) y cargador conectado/desconectado; tooltip con porcentaje/estado |
+| `backlight`, `battery` | brillo y batería desde `/sys`; scroll en `backlight`: ±10 % con OSD (`brightnessctl`, ámbar por encima del 60 %); batería leída de sysfs cada 1 s: OSD de baja (`warning` 20 %, ámbar), crítica (`critical` 10 %, rojo), cargador conectado (morado) y desconectado (gris si está por encima del umbral; ámbar/rojo si está bajo); tooltip con porcentaje/estado |
 | `power` | menú de energía nativo (`shutdown`, `reboot`, `suspend`, `logout` configurables) |
 | `workspaces` (opcional) | workspaces de niri por output; si no está en ninguna sección no se abre su IPC |
 
@@ -504,7 +506,7 @@ src/
 ├── config.rs          # parseo KDL y paleta grafito derivada del acento
 ├── state.rs           # estado de los widgets y mensajes Update
 └── services/
-    ├── sys.rs           # /proc y /sys: CPU, RAM, temperatura, brillo, batería (uevent netlink)
+    ├── sys.rs           # /proc y /sys: CPU, RAM, temperatura, brillo, batería
     ├── audio.rs         # pactl subscribe → volumen y mute de sink/source
     ├── network.rs       # nmcli (polling con refresco bajo demanda)
     ├── bluetooth.rs     # bluetoothctl (polling con refresco bajo demanda)

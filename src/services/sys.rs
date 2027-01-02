@@ -1,11 +1,8 @@
 use std::fs;
 use std::process::{Command, Stdio};
-use std::time::Duration;
-
-use calloop::channel::Sender;
 
 use crate::config::Config;
-use crate::state::{BatteryState, BatteryStatus, SysState, Update};
+use crate::state::{BatteryState, BatteryStatus, SysState};
 
 /// Poller for cheap /proc and /sys reads, with per-metric intervals (1 tick = 1 s).
 #[derive(Debug, Default)]
@@ -111,21 +108,16 @@ impl Poller {
             self.backlight_cd -= 1;
         }
 
-        // Battery is not polled here: it is event-driven (netlink power_supply
-        // uevents) with a slow fallback in the app (see refresh_battery).
-        changed
-    }
-
-    /// Read the battery now and update `sys.battery`. Returns true if changed.
-    pub fn refresh_battery(&mut self, sys: &mut SysState, cfg: &Config) -> bool {
+        // Battery: a few tiny cached sysfs reads once per second (~µs), so
+        // charger plug/unplug and low-battery OSDs react immediately.
         let device = cfg.widget("battery").s_or("device", "BAT0");
         let battery = read_battery(&device);
         if sys.battery != battery {
             sys.battery = battery;
-            true
-        } else {
-            false
+            changed = true;
         }
+
+        changed
     }
 }
 
@@ -266,84 +258,6 @@ fn read_battery(device: &str) -> BatteryState {
     }
 }
 
-/// True for kernel uevent messages coming from the power_supply subsystem
-/// (charger plug/unplug, battery status/capacity changes).
-fn is_power_supply_uevent(msg: &[u8]) -> bool {
-    msg.split(|&b| b == 0)
-        .any(|field| field == b"SUBSYSTEM=power_supply")
-}
-
-fn open_uevent_socket() -> Option<libc::c_int> {
-    unsafe {
-        let fd = libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
-            libc::NETLINK_KOBJECT_UEVENT,
-        );
-        if fd < 0 {
-            return None;
-        }
-        let mut addr: libc::sockaddr_nl = std::mem::zeroed();
-        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        addr.nl_pid = 0;
-        addr.nl_groups = 1;
-        let len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-        if libc::bind(
-            fd,
-            &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
-            len,
-        ) < 0
-        {
-            libc::close(fd);
-            return None;
-        }
-        Some(fd)
-    }
-}
-
-/// Listen to kernel `power_supply` uevents on a blocking netlink socket and
-/// notify the UI (`Update::BatteryChanged`) only when the charger is plugged /
-/// unplugged or the battery reports a change. No periodic sysfs reads here;
-/// the thread sleeps in `recv` consuming zero CPU (the app keeps a 30 s
-/// safety fallback in case an event is ever missed).
-pub fn spawn_battery_events(tx: Sender<Update>) {
-    let _ = std::thread::Builder::new()
-        .name("battery-uevent".into())
-        .spawn(move || {
-            loop {
-                let Some(fd) = open_uevent_socket() else {
-                    std::thread::sleep(Duration::from_secs(5));
-                    continue;
-                };
-                let mut buf = [0u8; 4096];
-                loop {
-                    let n = unsafe {
-                        libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
-                    };
-                    if n < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() == std::io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        break;
-                    }
-                    if n > 0 && is_power_supply_uevent(&buf[..n as usize]) {
-                        if tx.send(Update::BatteryChanged).is_err() {
-                            unsafe {
-                                libc::close(fd);
-                            }
-                            return;
-                        }
-                    }
-                }
-                unsafe {
-                    libc::close(fd);
-                }
-                std::thread::sleep(Duration::from_secs(2));
-            }
-        });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,17 +268,6 @@ mod tests {
         assert_eq!(cpu_usage((100, 50), (100, 50)), 0);
         assert_eq!(cpu_usage((100, 50), (200, 150)), 0);
         assert_eq!(cpu_usage((0, 0), (100, 0)), 100);
-    }
-
-    #[test]
-    fn filters_power_supply_uevents() {
-        let battery = b"change@/devices/LNXSYSTM:00/.../BAT0\0ACTION=change\0SUBSYSTEM=power_supply\0POWER_SUPPLY_NAME=BAT0\0";
-        assert!(is_power_supply_uevent(battery));
-        let ac = b"change@/devices/.../AC\0ACTION=change\0SUBSYSTEM=power_supply\0POWER_SUPPLY_NAME=AC\0";
-        assert!(is_power_supply_uevent(ac));
-        let input = b"add@/devices/.../input/input3\0ACTION=add\0SUBSYSTEM=input\0";
-        assert!(!is_power_supply_uevent(input));
-        assert!(!is_power_supply_uevent(b""));
     }
 
     #[test]
