@@ -1024,7 +1024,7 @@ fn widget_content_inner(ctx: &Ctx, name: &str) -> Option<WidgetContent> {
                 BatteryStatus::Charging => (wc.s_or("format-charging", BAT_CHARGING), fg),
                 BatteryStatus::NotCharging => (wc.s_or("format-plugged", BAT_PLUGGED), fg),
                 BatteryStatus::Discharging | BatteryStatus::Unknown => {
-                    let critical = wc.i_or("critical", 20);
+                    let critical = wc.i_or("critical", 10);
                     let color = if (bat.capacity as i64) <= critical {
                         urgent
                     } else {

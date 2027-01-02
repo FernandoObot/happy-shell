@@ -122,8 +122,8 @@ modules {
         device "BAT0"
         // Avisos OSD: batería baja al llegar a "warning" (ámbar), crítica al
         // llegar a "critical" (rojo), y cargador conectado/desconectado.
-        warning 30
-        critical 20
+        warning 20
+        critical 10
         format "{icon} {capacity}%"
         format-charging "󰂄 {capacity}%"
         format-plugged "󰚥 {capacity}%"

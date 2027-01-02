@@ -268,7 +268,8 @@ impl Widgets {
             Update::AppIcons(_)
             | Update::TrayMenu(_)
             | Update::LockAuth(_)
-            | Update::OsdExpire(_) => false,
+            | Update::OsdExpire(_)
+            | Update::BatteryChanged => false,
         }
     }
 }
@@ -299,6 +300,8 @@ pub enum Update {
     LockAuth(Result<(), String>),
     /// Hide the bottom OSD if it is still showing this generation.
     OsdExpire(u64),
+    /// Kernel power_supply uevent: re-read battery state / show battery OSD.
+    BatteryChanged,
 }
 
 #[cfg(test)]
@@ -314,43 +317,46 @@ mod tests {
             status: BatteryStatus::Discharging,
             minutes_left: None,
         };
-        // Baseline already low: warns once.
-        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Low));
-        assert_eq!(w.update(&bat, 30, 20), None);
-        bat.capacity = 24;
-        assert_eq!(w.update(&bat, 30, 20), None);
-        // Crossing critical emits critical once.
+        // Baseline above warning (20): no popup.
+        assert_eq!(w.update(&bat, 20, 10), None);
+        // Crossing warning emits Low once.
         bat.capacity = 20;
-        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Critical));
+        assert_eq!(w.update(&bat, 20, 10), Some(BatteryEvent::Low));
+        assert_eq!(w.update(&bat, 20, 10), None);
         bat.capacity = 19;
-        assert_eq!(w.update(&bat, 30, 20), None);
+        assert_eq!(w.update(&bat, 20, 10), None);
+        // Crossing critical (10) emits Critical once.
+        bat.capacity = 10;
+        assert_eq!(w.update(&bat, 20, 10), Some(BatteryEvent::Critical));
+        bat.capacity = 9;
+        assert_eq!(w.update(&bat, 20, 10), None);
         // Plugging emits Connected and resets the warnings.
         bat.status = BatteryStatus::Charging;
-        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Connected));
-        assert_eq!(w.update(&bat, 30, 20), None);
+        assert_eq!(w.update(&bat, 20, 10), Some(BatteryEvent::Connected));
+        assert_eq!(w.update(&bat, 20, 10), None);
         bat.capacity = 50;
-        assert_eq!(w.update(&bat, 30, 20), None);
+        assert_eq!(w.update(&bat, 20, 10), None);
         // Unplugging emits Disconnected.
         bat.status = BatteryStatus::Discharging;
-        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Disconnected));
+        assert_eq!(w.update(&bat, 20, 10), Some(BatteryEvent::Disconnected));
         // Above warning: no low popup; crossing warning later emits again.
         bat.capacity = 35;
-        assert_eq!(w.update(&bat, 30, 20), None);
-        bat.capacity = 30;
-        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Low));
-        bat.capacity = 29;
-        assert_eq!(w.update(&bat, 30, 20), None);
+        assert_eq!(w.update(&bat, 20, 10), None);
+        bat.capacity = 20;
+        assert_eq!(w.update(&bat, 20, 10), Some(BatteryEvent::Low));
+        bat.capacity = 19;
+        assert_eq!(w.update(&bat, 20, 10), None);
         // Full / NotCharging count as plugged.
         bat.capacity = 100;
         bat.status = BatteryStatus::Full;
-        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Connected));
+        assert_eq!(w.update(&bat, 20, 10), Some(BatteryEvent::Connected));
         bat.capacity = 80;
         bat.status = BatteryStatus::NotCharging;
-        assert_eq!(w.update(&bat, 30, 20), None);
+        assert_eq!(w.update(&bat, 20, 10), None);
         bat.status = BatteryStatus::Discharging;
-        assert_eq!(w.update(&bat, 30, 20), Some(BatteryEvent::Disconnected));
+        assert_eq!(w.update(&bat, 20, 10), Some(BatteryEvent::Disconnected));
         // No battery: silent and resets baseline.
         bat.present = false;
-        assert_eq!(w.update(&bat, 30, 20), None);
+        assert_eq!(w.update(&bat, 20, 10), None);
     }
 }
