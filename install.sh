@@ -125,7 +125,7 @@ case ":$PATH:" in
 esac
 
 say "Herramientas opcionales detectadas:"
-for tool in pactl nmcli bluetoothctl wpctl playerctl brightnessctl rsvg-convert kitty btop fc-cache greetd; do
+for tool in bluetoothctl wpctl playerctl brightnessctl rsvg-convert kitty btop fc-cache greetd; do
     if command -v "$tool" >/dev/null 2>&1 || [ -x "/usr/sbin/$tool" ] || [ -x "/sbin/$tool" ]; then
         printf '    %-14s sí\n' "$tool"
     else
@@ -166,6 +166,8 @@ Notas:
     usan brightnessctl (sudo apt install brightnessctl).
   - Si aún tienes waybar, quita su spawn-at-startup.
   - Para que las notificaciones las dibuje happy-shell, detén mako (o quítalo del arranque).
+  - La red (Wi-Fi) y el audio son nativos: basta con NetworkManager activo y PipeWire-Pulse;
+    no necesitas nm-applet ni pactl.
   - Fuentes recomendadas: Terminess Nerd Font Mono (texto) y JetBrainsMono Nerd Font (iconos).
     Copia los .ttf en ~/.local/share/fonts/ y ejecuta: fc-cache -f
 EOF

@@ -9,7 +9,7 @@ use crate::bar::{Action, Hit, HitActions};
 use crate::config::{Config, Palette, Rgba};
 use crate::launcher::{self, AppEntry};
 use crate::render::Renderer;
-use crate::state::{BatteryEvent, MenuNode, MenuTree, NotifView};
+use crate::state::{BatteryEvent, MenuNode, MenuTree, NotifView, WifiState};
 
 pub const CALENDAR_W: u32 = 300;
 pub const CALENDAR_H: u32 = 300;
@@ -22,6 +22,13 @@ const LAUNCHER_PAD: f32 = 16.0;
 const LAUNCHER_SEARCH_H: f32 = 36.0;
 pub const POWER_W: u32 = 260;
 pub const POWER_H: u32 = 208;
+pub const NETWORK_W: u32 = 340;
+pub const NETWORK_H: u32 = 420;
+const NET_ROW_H: f32 = 42.0;
+const NET_PAD: f32 = 12.0;
+const NET_HEADER_H: f32 = 38.0;
+const NET_FOOTER_H: f32 = 36.0;
+pub const WIFI_PASSWORD_MAX: usize = 64;
 pub const TOAST_W: u32 = 352;
 pub const TOAST_CARD_H: u32 = 74;
 pub const TOAST_GAP: u32 = 8;
@@ -55,6 +62,27 @@ impl LauncherState {
             selected: 0,
             scroll: 0,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PasswordPrompt {
+    pub ssid: String,
+    pub input: String,
+}
+
+/// UI state of the native Wi-Fi popup. Network data itself comes from
+/// `WifiState` in the shared widgets state.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkPopupState {
+    pub selected: usize,
+    pub scroll: usize,
+    pub password: Option<PasswordPrompt>,
+}
+
+impl NetworkPopupState {
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -738,6 +766,510 @@ pub fn draw_launcher(
 // Power menu
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Network / Wi-Fi popup
+// ---------------------------------------------------------------------------
+
+fn wifi_signal_icon(strength: u8) -> &'static str {
+    match strength {
+        80..=255 => "󰤨",
+        60..80 => "󰤥",
+        40..60 => "󰤢",
+        20..40 => "󰤟",
+        _ => "󰤯",
+    }
+}
+
+fn network_list_top() -> f32 {
+    NET_PAD + NET_HEADER_H
+}
+
+pub fn network_visible_rows(h: u32) -> usize {
+    let top = network_list_top();
+    let bottom = h as f32 - NET_PAD - NET_FOOTER_H;
+    let rows = ((bottom - top) / NET_ROW_H).floor();
+    rows.max(1.0) as usize
+}
+
+/// Keep the selection inside the visible list window.
+pub fn network_clamp(state: &mut NetworkPopupState, total: usize, h: u32) {
+    let rows = network_visible_rows(h);
+    if total == 0 {
+        state.selected = 0;
+        state.scroll = 0;
+        return;
+    }
+    if state.selected >= total {
+        state.selected = total - 1;
+    }
+    let max_scroll = total.saturating_sub(rows);
+    if state.selected < state.scroll {
+        state.scroll = state.selected;
+    } else if state.selected >= state.scroll + rows {
+        state.scroll = state.selected + 1 - rows;
+    }
+    state.scroll = state.scroll.min(max_scroll);
+}
+
+/// Scroll the list by `delta` rows with the mouse wheel.
+pub fn network_scroll(state: &mut NetworkPopupState, total: usize, h: u32, delta: i32) {
+    let rows = network_visible_rows(h);
+    if total == 0 {
+        return;
+    }
+    let max_scroll = total.saturating_sub(rows);
+    let new_scroll = (state.scroll as i32 + delta).clamp(0, max_scroll as i32) as usize;
+    state.scroll = new_scroll;
+    if state.selected < state.scroll {
+        state.selected = state.scroll;
+    } else if state.selected >= state.scroll + rows {
+        state.selected = (state.scroll + rows - 1).min(total - 1);
+    }
+    network_clamp(state, total, h);
+}
+
+pub fn draw_network(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    state: &NetworkPopupState,
+    wifi: &WifiState,
+    w: u32,
+    h: u32,
+) -> Vec<Hit> {
+    let (wf, hf) = (w as f32, h as f32);
+    let pal = &cfg.palette;
+    let fs = cfg.bar.font_size;
+    let radius = cfg.bar.radius;
+    let mut hits = Vec::new();
+    draw_card(renderer, cfg, 0.0, 0.0, wf, hf, radius);
+
+    // Header: title + Wi-Fi toggle switch.
+    let header_cy = NET_PAD + 14.0;
+    text(
+        renderer,
+        cfg,
+        NET_PAD + 4.0,
+        header_cy,
+        "Wi-Fi",
+        fs,
+        Weight::BOLD,
+        pal.fg,
+    );
+    let sw_w = 34.0;
+    let sw_h = 18.0;
+    let sw_x = wf - NET_PAD - sw_w - 2.0;
+    let sw_y = header_cy - sw_h / 2.0;
+    if wifi.enabled {
+        renderer.fill_round_rect(sw_x, sw_y, sw_w, sw_h, sw_h / 2.0, pal.accent);
+        let knob = sw_h - 5.0;
+        renderer.fill_round_rect(
+            sw_x + sw_w - sw_h / 2.0 - knob / 2.0,
+            header_cy - knob / 2.0,
+            knob,
+            knob,
+            knob / 2.0,
+            on_color(pal),
+        );
+    } else {
+        renderer.stroke_round_rect(sw_x, sw_y, sw_w, sw_h, sw_h / 2.0, 1.0, pal.muted);
+        let knob = sw_h - 5.0;
+        renderer.fill_round_rect(
+            sw_x + sw_h / 2.0 - knob / 2.0,
+            header_cy - knob / 2.0,
+            knob,
+            knob,
+            knob / 2.0,
+            pal.muted,
+        );
+    }
+    hits.push(Hit {
+        x: sw_x - 6.0,
+        y: sw_y - 6.0,
+        w: sw_w + 12.0,
+        h: sw_h + 12.0,
+        actions: HitActions {
+            click: Some(Action::WifiToggle),
+            ..Default::default()
+        },
+    });
+    let sep_y = NET_PAD + NET_HEADER_H - 6.0;
+    renderer.fill_rect(
+        NET_PAD + 2.0,
+        sep_y,
+        wf - 2.0 * (NET_PAD + 2.0),
+        1.0,
+        pal.border,
+    );
+
+    let list_top = network_list_top();
+    let list_bottom = hf - NET_PAD - NET_FOOTER_H;
+
+    if let Some(prompt) = &state.password {
+        // Password entry for a secured network without a saved profile.
+        let title_y = list_top + 16.0;
+        let title = format!("Conectar a «{}»", prompt.ssid);
+        let title = truncate_to_width(
+            renderer,
+            cfg,
+            &title,
+            fs,
+            Weight::BOLD,
+            wf - 2.0 * NET_PAD - 8.0,
+        );
+        text(
+            renderer,
+            cfg,
+            NET_PAD + 4.0,
+            title_y,
+            &title,
+            fs,
+            Weight::BOLD,
+            pal.fg,
+        );
+
+        let box_x = NET_PAD;
+        let box_y = list_top + 36.0;
+        let box_w = wf - 2.0 * NET_PAD;
+        let box_h = 34.0;
+        renderer.fill_round_rect(box_x, box_y, box_w, box_h, 6.0, pal.surface);
+        renderer.stroke_round_rect(box_x, box_y, box_w, box_h, 6.0, 1.0, pal.accent);
+        let text_cy = box_y + box_h / 2.0;
+        if prompt.input.is_empty() {
+            text(
+                renderer,
+                cfg,
+                box_x + 10.0,
+                text_cy,
+                "Contraseña",
+                fs,
+                Weight::NORMAL,
+                pal.faint,
+            );
+        } else {
+            let masked: String = "•".repeat(prompt.input.chars().count());
+            let masked =
+                truncate_to_width(renderer, cfg, &masked, fs, Weight::NORMAL, box_w - 40.0);
+            let end_x = text(
+                renderer,
+                cfg,
+                box_x + 10.0,
+                text_cy,
+                &masked,
+                fs,
+                Weight::NORMAL,
+                pal.fg,
+            );
+            renderer.fill_rect(end_x + 2.0, text_cy - fs * 0.55, 1.5, fs * 1.1, pal.accent);
+        }
+
+        let help_y = box_y + box_h + 20.0;
+        text(
+            renderer,
+            cfg,
+            NET_PAD + 4.0,
+            help_y,
+            "Introduce la contraseña Wi-Fi (WPA/WPA2)",
+            (fs - 2.0).max(8.0),
+            Weight::NORMAL,
+            pal.muted,
+        );
+
+        // Buttons: Conectar / Cancelar.
+        let btn_y = help_y + 18.0;
+        let btn_h = 32.0;
+        let connect_w = 92.0;
+        let cancel_w = 88.0;
+        renderer.fill_round_rect(NET_PAD + 4.0, btn_y, connect_w, btn_h, 6.0, pal.accent);
+        let label = "Conectar";
+        let lw = measure(renderer, cfg, label, fs, Weight::BOLD);
+        text(
+            renderer,
+            cfg,
+            NET_PAD + 4.0 + (connect_w - lw) / 2.0,
+            btn_y + btn_h / 2.0,
+            label,
+            fs,
+            Weight::BOLD,
+            on_color(pal),
+        );
+        hits.push(Hit {
+            x: NET_PAD + 4.0,
+            y: btn_y,
+            w: connect_w,
+            h: btn_h,
+            actions: HitActions {
+                click: Some(Action::WifiPasswordSubmit),
+                ..Default::default()
+            },
+        });
+        let cx = NET_PAD + 4.0 + connect_w + 10.0;
+        renderer.stroke_round_rect(cx, btn_y, cancel_w, btn_h, 6.0, 1.0, pal.border);
+        let label = "Cancelar";
+        let lw = measure(renderer, cfg, label, fs, Weight::NORMAL);
+        text(
+            renderer,
+            cfg,
+            cx + (cancel_w - lw) / 2.0,
+            btn_y + btn_h / 2.0,
+            label,
+            fs,
+            Weight::NORMAL,
+            pal.muted,
+        );
+        hits.push(Hit {
+            x: cx,
+            y: btn_y,
+            w: cancel_w,
+            h: btn_h,
+            actions: HitActions {
+                click: Some(Action::WifiPasswordCancel),
+                ..Default::default()
+            },
+        });
+    } else if !wifi.available {
+        let cy = (list_top + list_bottom) / 2.0;
+        let msg = "No se encontró adaptador Wi-Fi";
+        let tw = measure(renderer, cfg, msg, fs, Weight::NORMAL);
+        text(
+            renderer,
+            cfg,
+            (wf - tw) / 2.0,
+            cy,
+            msg,
+            fs,
+            Weight::NORMAL,
+            pal.muted,
+        );
+    } else if !wifi.enabled {
+        let cy = (list_top + list_bottom) / 2.0;
+        let msg = "Wi-Fi desactivado";
+        let tw = measure(renderer, cfg, msg, fs, Weight::BOLD);
+        text(
+            renderer,
+            cfg,
+            (wf - tw) / 2.0,
+            cy - 8.0,
+            msg,
+            fs,
+            Weight::BOLD,
+            pal.fg,
+        );
+        let sub = "Activa el interruptor para ver redes";
+        let sw = measure(renderer, cfg, sub, (fs - 2.0).max(8.0), Weight::NORMAL);
+        text(
+            renderer,
+            cfg,
+            (wf - sw) / 2.0,
+            cy + 14.0,
+            sub,
+            (fs - 2.0).max(8.0),
+            Weight::NORMAL,
+            pal.muted,
+        );
+    } else {
+        let total = wifi.networks.len();
+        let rows = network_visible_rows(h);
+        // Wheel scrolling over the list area.
+        hits.push(Hit {
+            x: NET_PAD,
+            y: list_top,
+            w: wf - 2.0 * NET_PAD,
+            h: (list_bottom - list_top).max(NET_ROW_H),
+            actions: HitActions {
+                scroll_up: Some(Action::WifiScroll(-1)),
+                scroll_down: Some(Action::WifiScroll(1)),
+                ..Default::default()
+            },
+        });
+        if total == 0 {
+            let cy = (list_top + list_bottom) / 2.0;
+            let msg = "Buscando redes…";
+            let tw = measure(renderer, cfg, msg, fs, Weight::NORMAL);
+            text(
+                renderer,
+                cfg,
+                (wf - tw) / 2.0,
+                cy,
+                msg,
+                fs,
+                Weight::NORMAL,
+                pal.muted,
+            );
+        } else {
+            let start = state.scroll.min(total.saturating_sub(1));
+            let end = total.min(start + rows);
+            let selected = state.selected.min(total - 1);
+            for (vis, idx) in (start..end).enumerate() {
+                let net = &wifi.networks[idx];
+                let y = list_top + vis as f32 * NET_ROW_H;
+                let cy = y + NET_ROW_H / 2.0;
+                let is_sel = idx == selected;
+                let is_connecting = wifi.connecting.as_deref() == Some(net.ssid.as_str());
+                let color = if is_sel {
+                    renderer.fill_round_rect(
+                        NET_PAD,
+                        y + 2.0,
+                        wf - 2.0 * NET_PAD,
+                        NET_ROW_H - 4.0,
+                        6.0,
+                        pal.accent,
+                    );
+                    on_color(pal)
+                } else if net.connected {
+                    pal.accent
+                } else {
+                    pal.fg
+                };
+                let weight = if is_sel || net.connected {
+                    Weight::BOLD
+                } else {
+                    Weight::NORMAL
+                };
+                let sig_color = if is_sel { color } else { pal.muted };
+                text(
+                    renderer,
+                    cfg,
+                    NET_PAD + 10.0,
+                    cy,
+                    wifi_signal_icon(net.strength),
+                    fs,
+                    Weight::NORMAL,
+                    sig_color,
+                );
+                let right_space = 66.0;
+                let max_w = wf - 2.0 * NET_PAD - 34.0 - right_space;
+                let label = truncate_to_width(renderer, cfg, &net.ssid, fs, weight, max_w);
+                text(renderer, cfg, NET_PAD + 34.0, cy, &label, fs, weight, color);
+                let right_x = wf - NET_PAD - 12.0;
+                if is_connecting {
+                    let dots = "…";
+                    let dw = measure(renderer, cfg, dots, fs, Weight::BOLD);
+                    text(
+                        renderer,
+                        cfg,
+                        right_x - dw,
+                        cy,
+                        dots,
+                        fs,
+                        Weight::BOLD,
+                        color,
+                    );
+                } else if net.connected {
+                    let mark = "󰄬";
+                    let mw = measure(renderer, cfg, mark, fs, Weight::BOLD);
+                    text(
+                        renderer,
+                        cfg,
+                        right_x - mw,
+                        cy,
+                        mark,
+                        fs,
+                        Weight::BOLD,
+                        color,
+                    );
+                } else if net.secured {
+                    let lock = "󰌾";
+                    let lw = measure(renderer, cfg, lock, (fs - 2.0).max(8.0), Weight::NORMAL);
+                    text(
+                        renderer,
+                        cfg,
+                        right_x - lw,
+                        cy,
+                        lock,
+                        (fs - 2.0).max(8.0),
+                        Weight::NORMAL,
+                        if is_sel { color } else { pal.muted },
+                    );
+                }
+                hits.push(Hit {
+                    x: NET_PAD,
+                    y,
+                    w: wf - 2.0 * NET_PAD,
+                    h: NET_ROW_H,
+                    actions: HitActions {
+                        click: Some(Action::WifiSelect(net.ssid.clone())),
+                        ..Default::default()
+                    },
+                });
+            }
+        }
+    }
+
+    // Footer: refresh button + status/error message.
+    let footer_sep = hf - NET_PAD - NET_FOOTER_H - 2.0;
+    renderer.fill_rect(
+        NET_PAD + 2.0,
+        footer_sep,
+        wf - 2.0 * (NET_PAD + 2.0),
+        1.0,
+        pal.border,
+    );
+    let foot_cy = footer_sep + NET_FOOTER_H / 2.0;
+    let refresh_label = "󰑐 Actualizar";
+    let rw = measure(renderer, cfg, refresh_label, fs, Weight::NORMAL);
+    text(
+        renderer,
+        cfg,
+        NET_PAD + 4.0,
+        foot_cy,
+        refresh_label,
+        fs,
+        Weight::NORMAL,
+        if wifi.enabled { pal.accent } else { pal.muted },
+    );
+    hits.push(Hit {
+        x: NET_PAD,
+        y: footer_sep,
+        w: rw + 16.0,
+        h: NET_FOOTER_H,
+        actions: HitActions {
+            click: Some(Action::WifiScan),
+            ..Default::default()
+        },
+    });
+    let status = if state.password.is_some() {
+        Some(("Enter: conectar · Esc: cancelar".to_string(), pal.muted))
+    } else if let Some(err) = &wifi.error {
+        let msg = truncate_to_width(
+            renderer,
+            cfg,
+            err,
+            (fs - 2.0).max(8.0),
+            Weight::NORMAL,
+            wf - NET_PAD * 2.0 - rw - 22.0,
+        );
+        Some((msg, pal.urgent))
+    } else if let Some(name) = &wifi.connecting {
+        let msg = format!("Conectando a {name}…");
+        let msg = truncate_to_width(
+            renderer,
+            cfg,
+            &msg,
+            (fs - 2.0).max(8.0),
+            Weight::NORMAL,
+            wf - NET_PAD * 2.0 - rw - 22.0,
+        );
+        Some((msg, pal.muted))
+    } else {
+        None
+    };
+    if let Some((msg, color)) = status {
+        let size = (fs - 2.0).max(8.0);
+        let mw = measure(renderer, cfg, &msg, size, Weight::NORMAL);
+        text(
+            renderer,
+            cfg,
+            wf - NET_PAD - 4.0 - mw,
+            foot_cy,
+            &msg,
+            size,
+            Weight::NORMAL,
+            color,
+        );
+    }
+    hits
+}
+
 pub fn draw_power(
     renderer: &mut Renderer,
     cfg: &Config,
@@ -1376,6 +1908,125 @@ mod tests {
         for hit in &hits {
             assert!(hit.x >= 0.0 && hit.x + hit.w <= CALENDAR_W as f32 + 0.01);
         }
+    }
+
+    #[test]
+    fn network_popup_lists_and_prompts_password() {
+        use crate::state::WifiNetwork;
+        let cfg = Config::default();
+        let mut r = renderer(&cfg);
+        r.resize(NETWORK_W, NETWORK_H);
+        let wifi = WifiState {
+            available: true,
+            enabled: true,
+            networks: vec![
+                WifiNetwork {
+                    ssid: "Casa".into(),
+                    strength: 90,
+                    secured: true,
+                    connected: true,
+                    known: true,
+                },
+                WifiNetwork {
+                    ssid: "Abierta".into(),
+                    strength: 40,
+                    secured: false,
+                    connected: false,
+                    known: false,
+                },
+                WifiNetwork {
+                    ssid: "Vecina".into(),
+                    strength: 70,
+                    secured: true,
+                    connected: false,
+                    known: false,
+                },
+            ],
+            error: None,
+            connecting: None,
+        };
+        let hits = draw_network(
+            &mut r,
+            &cfg,
+            &NetworkPopupState::new(),
+            &wifi,
+            NETWORK_W,
+            NETWORK_H,
+        );
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h.actions.click, Some(Action::WifiToggle)))
+        );
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h.actions.click, Some(Action::WifiScan)))
+        );
+        for ssid in ["Casa", "Abierta", "Vecina"] {
+            assert!(hits.iter().any(|h| matches!(
+                &h.actions.click,
+                Some(Action::WifiSelect(s)) if s == ssid
+            )));
+        }
+        assert!(
+            hits.iter()
+                .any(|h| matches!(&h.actions.scroll_down, Some(Action::WifiScroll(1))))
+        );
+
+        // Password prompt replaces the list and exposes submit/cancel.
+        let state = NetworkPopupState {
+            password: Some(PasswordPrompt {
+                ssid: "Vecina".into(),
+                input: "secreto".into(),
+            }),
+            ..Default::default()
+        };
+        let hits = draw_network(&mut r, &cfg, &state, &wifi, NETWORK_W, NETWORK_H);
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h.actions.click, Some(Action::WifiPasswordSubmit)))
+        );
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h.actions.click, Some(Action::WifiPasswordCancel)))
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|h| matches!(h.actions.click, Some(Action::WifiSelect(_))))
+        );
+
+        // Disabled radio keeps toggle/refresh but shows no networks.
+        let off = WifiState {
+            enabled: false,
+            ..wifi.clone()
+        };
+        let hits = draw_network(
+            &mut r,
+            &cfg,
+            &NetworkPopupState::new(),
+            &off,
+            NETWORK_W,
+            NETWORK_H,
+        );
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h.actions.click, Some(Action::WifiToggle)))
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|h| matches!(h.actions.click, Some(Action::WifiSelect(_))))
+        );
+
+        let mut st = NetworkPopupState::new();
+        network_clamp(&mut st, 3, NETWORK_H);
+        network_scroll(&mut st, 20, NETWORK_H, 1);
+        assert_eq!(st.scroll, 1);
+        st.selected = 19;
+        network_clamp(&mut st, 20, NETWORK_H);
+        assert_eq!(st.selected, 19);
+        let rows = network_visible_rows(NETWORK_H);
+        assert!(st.scroll + rows >= 20);
     }
 
     #[test]

@@ -61,6 +61,7 @@ pub enum PopupRequest {
     Calendar,
     Launcher,
     Power,
+    Network,
 }
 
 /// Something the bar can do on click or scroll.
@@ -70,6 +71,17 @@ pub enum Action {
     /// Run a shell command detached (`sh -c`).
     Run(String),
     ToggleBluetooth,
+    /// Toggle Wi-Fi radio power through NetworkManager.
+    WifiToggle,
+    /// Request a fresh Wi-Fi scan.
+    WifiScan,
+    /// Pick a Wi-Fi network from the popup list.
+    WifiSelect(String),
+    /// Confirm the password prompt and connect.
+    WifiPasswordSubmit,
+    WifiPasswordCancel,
+    /// Scroll the Wi-Fi list by N rows.
+    WifiScroll(i32),
     TrayCall {
         service: String,
         path: String,
@@ -601,7 +613,7 @@ fn widget_actions(ctx: &Ctx, name: &str) -> HitActions {
                 "microphone" | "pulseaudio#microphone" => {
                     cmd("wpctl set-mute @DEFAULT_SOURCE@ toggle")
                 }
-                "network" => cmd("nm-connection-editor"),
+                "network" => Some(Action::OpenPopup(PopupRequest::Network)),
                 "media-prev" => cmd("playerctl previous"),
                 "media-play" | "media-pause" => cmd("playerctl play-pause"),
                 "media-next" => cmd("playerctl next"),
@@ -614,6 +626,7 @@ fn widget_actions(ctx: &Ctx, name: &str) -> HitActions {
             match name {
                 "cpu" | "memory" | "temperature" => cmd("kitty -e btop"),
                 "bluetooth" => cmd("blueman-manager"),
+                "network" => cmd("nm-connection-editor"),
                 "volume" | "pulseaudio" => cmd("pavucontrol"),
                 _ => None,
             },

@@ -59,6 +59,7 @@ use crate::niri::{self, NiriState};
 use crate::pam;
 use crate::popup::{self, CalendarState, LauncherState, PowerState};
 use crate::render::Renderer;
+use crate::services::network::NetworkCommand;
 use crate::services::{self, sys};
 use crate::state::{BatteryWatch, MenuTree, ReadingMode, Update, Widgets};
 use crate::wallpaper;
@@ -118,6 +119,14 @@ struct OverlaySurface {
     hits: Vec<Hit>,
 }
 
+/// Fullscreen fully-transparent overlay used only to catch clicks outside an
+/// open popup. The shm buffer is left zero-filled (sparse, no physical pages).
+struct BackdropSurface {
+    output: wl_output::WlOutput,
+    layer: LayerSurface,
+    _buffer: Option<(SlotPool, Buffer)>,
+}
+
 /// Fullscreen transparent overlay whose backdrop niri desaturates
 /// (via a layer-rule with background-effect saturation 0).
 struct MonoSurface {
@@ -170,6 +179,7 @@ enum PopupKind {
     Calendar(CalendarState),
     Launcher(LauncherState),
     Power(PowerState),
+    Network(popup::NetworkPopupState),
     TrayMenu(TrayMenuState),
 }
 
@@ -183,6 +193,8 @@ enum KeyOp {
     Close,
     LaunchSelected,
     PowerSelected,
+    WifiSelected,
+    WifiPasswordSubmit,
     TrayMenuBack,
 }
 
@@ -206,6 +218,8 @@ pub struct App {
     modifiers: Modifiers,
     bars: Vec<BarSurface>,
     popup: Option<Popup>,
+    /// Transparent click-catcher surfaces under an open popup (one per output).
+    backdrops: Vec<BackdropSurface>,
     toasts: Option<OverlaySurface>,
     /// Current pointer position over a bar (for tooltips).
     hover: Option<HoverState>,
@@ -243,8 +257,10 @@ pub struct App {
     sys_poller: sys::Poller,
     /// Edge detector for battery OSD popups (low/critical, charger events).
     battery_watch: BatteryWatch,
-    /// Wakes the polling services (bluetooth, network, mpris) right after a click.
+    /// Wakes the polling services (bluetooth, mpris) right after a click.
     refreshers: Vec<std::sync::mpsc::Sender<()>>,
+    /// Command channel to the NetworkManager worker.
+    network_tx: Option<std::sync::mpsc::Sender<NetworkCommand>>,
     /// Last skwd-wall state mirrored into the greeter snapshot (mtime stamp).
     greeter_sync_stamp: Option<(u128, u128)>,
     /// Guards against overlapping snapshot copies on a background thread.
@@ -284,6 +300,7 @@ impl App {
             modifiers: Modifiers::default(),
             bars: Vec::new(),
             popup: None,
+            backdrops: Vec::new(),
             toasts: None,
             hover: None,
             tooltip: None,
@@ -309,6 +326,7 @@ impl App {
             sys_poller: sys::Poller::default(),
             battery_watch: BatteryWatch::default(),
             refreshers: Vec::new(),
+            network_tx: None,
             greeter_sync_stamp: None,
             greeter_sync_busy: Arc::new(AtomicBool::new(false)),
         }
@@ -397,6 +415,17 @@ impl App {
     fn refresh_services(&self) {
         for tx in &self.refreshers {
             let _ = tx.send(());
+        }
+        self.send_network(NetworkCommand::Refresh);
+    }
+
+    pub fn set_network_tx(&mut self, tx: std::sync::mpsc::Sender<NetworkCommand>) {
+        self.network_tx = Some(tx);
+    }
+
+    fn send_network(&self, cmd: NetworkCommand) {
+        if let Some(tx) = &self.network_tx {
+            let _ = tx.send(cmd);
         }
     }
 
@@ -517,6 +546,7 @@ impl App {
             "launcher" => self.toggle_popup(PopupRequest::Launcher),
             "power" => self.toggle_popup(PopupRequest::Power),
             "calendar" => self.toggle_popup(PopupRequest::Calendar),
+            "network" => self.toggle_popup(PopupRequest::Network),
             "reading" => {
                 let next = self.widgets.reading.next();
                 self.set_reading_mode(next);
@@ -596,6 +626,52 @@ impl App {
             pool_width: 0,
             hits: Vec::new(),
         })
+    }
+
+    fn create_backdrop(&mut self, output: &wl_output::WlOutput) -> Option<BackdropSurface> {
+        let surface = self.compositor_state.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Overlay,
+            Some("happy-shell-popup-backdrop"),
+            Some(output),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        // Leave the bar uncovered so its own buttons stay clickable while a
+        // popup is open (the backdrop only catches clicks in the content area).
+        layer.set_margin(
+            (self.config.bar.margin_top + self.config.bar.height) as i32,
+            0,
+            0,
+            0,
+        );
+        layer.set_size(0, 0);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.commit();
+        Some(BackdropSurface {
+            output: output.clone(),
+            layer,
+            _buffer: None,
+        })
+    }
+
+    /// Create transparent click-catcher surfaces on every output while a popup
+    /// is open. They are created before the popup surface so the popup stays
+    /// on top; clicking anywhere outside the popup lands here and closes it.
+    fn ensure_backdrops(&mut self) {
+        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+        self.backdrops.retain(|b| outputs.contains(&b.output));
+        for output in &outputs {
+            if self.backdrops.iter().any(|b| &b.output == output) {
+                continue;
+            }
+            if let Some(b) = self.create_backdrop(output) {
+                self.backdrops.push(b);
+            }
+        }
+        let _ = self.conn.flush();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -682,6 +758,7 @@ impl App {
             (Some(p), PopupRequest::Calendar) => matches!(p.kind, PopupKind::Calendar(_)),
             (Some(p), PopupRequest::Launcher) => matches!(p.kind, PopupKind::Launcher(_)),
             (Some(p), PopupRequest::Power) => matches!(p.kind, PopupKind::Power(_)),
+            (Some(p), PopupRequest::Network) => matches!(p.kind, PopupKind::Network(_)),
             _ => false,
         };
         if same {
@@ -713,11 +790,19 @@ impl App {
                 (out_h - popup::POWER_H as i32) / 2,
                 (out_w - popup::POWER_W as i32) / 2,
             ),
+            PopupRequest::Network => (
+                popup::NETWORK_W,
+                popup::NETWORK_H,
+                bar.margin_top as i32 + bar.height as i32 + 8,
+                (out_w - popup::NETWORK_W as i32) / 2,
+            ),
         };
         // Anchor to the bottom edge: niri offsets top-anchored overlay surfaces
         // by the bar's exclusive zone, bottom-anchored ones stay exactly where
         // the bottom margin puts them.
         let bottom = (out_h - top - h as i32).max(0);
+        // Transparent full-screen click catchers below the popup (created first).
+        self.ensure_backdrops();
         let kind = match request {
             PopupRequest::Calendar => PopupKind::Calendar(CalendarState::new()),
             PopupRequest::Launcher => {
@@ -727,6 +812,7 @@ impl App {
                 PopupKind::Launcher(LauncherState::new())
             }
             PopupRequest::Power => PopupKind::Power(PowerState::new()),
+            PopupRequest::Network => PopupKind::Network(popup::NetworkPopupState::new()),
         };
         if let Some(surface) = self.create_overlay(
             &output,
@@ -740,11 +826,97 @@ impl App {
         ) {
             self.popup = Some(Popup { surface, kind });
             self.dirty = true;
+            if request == PopupRequest::Network {
+                self.send_network(NetworkCommand::Refresh);
+            }
         }
     }
 
+    /// Connect to the network currently highlighted in the Wi-Fi popup.
+    fn wifi_selected(&mut self) {
+        let selected = match self.popup.as_ref() {
+            Some(Popup {
+                kind: PopupKind::Network(state),
+                ..
+            }) => state.selected,
+            _ => return,
+        };
+        if let Some(net) = self.widgets.wifi.networks.get(selected) {
+            let ssid = net.ssid.clone();
+            self.wifi_select_ssid(ssid);
+        }
+    }
+
+    /// Pick a Wi-Fi network: reuse saved/open profiles directly, otherwise ask
+    /// for the password in the popup before connecting.
+    fn wifi_select_ssid(&mut self, ssid: String) {
+        let Some(net) = self
+            .widgets
+            .wifi
+            .networks
+            .iter()
+            .find(|n| n.ssid == ssid)
+            .cloned()
+        else {
+            return;
+        };
+        if net.connected || self.widgets.wifi.connecting.as_deref() == Some(net.ssid.as_str()) {
+            return;
+        }
+        if net.secured && !net.known {
+            if let Some(Popup {
+                kind: PopupKind::Network(state),
+                ..
+            }) = self.popup.as_mut()
+            {
+                state.password = Some(popup::PasswordPrompt {
+                    ssid: net.ssid,
+                    input: String::new(),
+                });
+            }
+            self.dirty = true;
+            return;
+        }
+        self.send_network(NetworkCommand::WifiConnect {
+            ssid: net.ssid,
+            password: None,
+        });
+    }
+
+    fn wifi_password_submit(&mut self) {
+        let prompt = match self.popup.as_mut() {
+            Some(Popup {
+                kind: PopupKind::Network(state),
+                ..
+            }) => state.password.take(),
+            _ => None,
+        };
+        let Some(prompt) = prompt else {
+            return;
+        };
+        if prompt.input.is_empty() {
+            // Keep the prompt open until a password is typed.
+            if let Some(Popup {
+                kind: PopupKind::Network(state),
+                ..
+            }) = self.popup.as_mut()
+            {
+                state.password = Some(prompt);
+            }
+            return;
+        }
+        self.send_network(NetworkCommand::WifiConnect {
+            ssid: prompt.ssid,
+            password: Some(prompt.input),
+        });
+        self.dirty = true;
+    }
+
     fn close_popup(&mut self) {
-        if self.popup.take().is_some() {
+        let had_popup = self.popup.take().is_some();
+        let had_backdrops = !self.backdrops.is_empty();
+        self.backdrops.clear();
+        if had_popup || had_backdrops {
             self.dirty = true;
         }
     }
@@ -816,6 +988,7 @@ impl App {
             (out_w - margin_sides - w as i32).max(margin_sides),
         );
         let bottom = (out_h - top - h as i32).max(0);
+        self.ensure_backdrops();
         if let Some(surface) = self.create_overlay(
             &output,
             Anchor::BOTTOM | Anchor::LEFT,
@@ -1258,6 +1431,63 @@ impl App {
                     Keysym::Return | Keysym::KP_Enter => op = KeyOp::PowerSelected,
                     _ => {}
                 },
+                PopupKind::Network(state) => {
+                    if let Some(prompt) = state.password.as_mut() {
+                        match event.keysym {
+                            Keysym::Escape => {
+                                state.password = None;
+                                changed = true;
+                            }
+                            Keysym::Return | Keysym::KP_Enter => op = KeyOp::WifiPasswordSubmit,
+                            Keysym::BackSpace => {
+                                if prompt.input.pop().is_some() {
+                                    changed = true;
+                                }
+                            }
+                            _ => {
+                                let ctrl_alt = self.modifiers.ctrl
+                                    || self.modifiers.alt
+                                    || self.modifiers.logo;
+                                if !ctrl_alt {
+                                    if let Some(text) = &event.utf8 {
+                                        let printable: String =
+                                            text.chars().filter(|c| !c.is_control()).collect();
+                                        for ch in printable.chars() {
+                                            if prompt.input.chars().count()
+                                                < popup::WIFI_PASSWORD_MAX
+                                            {
+                                                prompt.input.push(ch);
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match event.keysym {
+                            Keysym::Escape => op = KeyOp::Close,
+                            Keysym::Up => {
+                                state.selected = state.selected.saturating_sub(1);
+                                changed = true;
+                            }
+                            Keysym::Down => {
+                                state.selected = state.selected.saturating_add(1);
+                                changed = true;
+                            }
+                            Keysym::Home => {
+                                state.selected = 0;
+                                changed = true;
+                            }
+                            Keysym::End => {
+                                state.selected = usize::MAX / 2;
+                                changed = true;
+                            }
+                            Keysym::Return | Keysym::KP_Enter => op = KeyOp::WifiSelected,
+                            _ => {}
+                        }
+                    }
+                }
                 PopupKind::TrayMenu(state) => match event.keysym {
                     Keysym::Escape => op = KeyOp::Close,
                     Keysym::Left | Keysym::BackSpace => {
@@ -1283,6 +1513,15 @@ impl App {
                     if (state.selected, state.scroll) != before {
                         changed = true;
                     }
+                } else if let PopupKind::Network(state) = &mut popup.kind {
+                    if state.password.is_none() {
+                        let total = self.widgets.wifi.networks.len();
+                        let before = (state.selected, state.scroll);
+                        popup::network_clamp(state, total, h);
+                        if (state.selected, state.scroll) != before {
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -1294,6 +1533,8 @@ impl App {
             KeyOp::Close => self.close_popup(),
             KeyOp::LaunchSelected => self.launch_selected(),
             KeyOp::PowerSelected => self.run_power_selected(),
+            KeyOp::WifiSelected => self.wifi_selected(),
+            KeyOp::WifiPasswordSubmit => self.wifi_password_submit(),
             KeyOp::TrayMenuBack => self.tray_menu_navigate(-1),
         }
     }
@@ -1328,6 +1569,43 @@ impl App {
             }
             Action::OpenPopup(request) => self.toggle_popup(request),
             Action::ClosePopup => self.close_popup(),
+            Action::WifiToggle => self.send_network(NetworkCommand::WifiToggle),
+            Action::WifiScan => self.send_network(NetworkCommand::WifiScan),
+            Action::WifiSelect(ssid) => self.wifi_select_ssid(ssid),
+            Action::WifiPasswordSubmit => self.wifi_password_submit(),
+            Action::WifiPasswordCancel => {
+                if let Some(Popup {
+                    kind: PopupKind::Network(state),
+                    ..
+                }) = self.popup.as_mut()
+                {
+                    if state.password.take().is_some() {
+                        self.dirty = true;
+                    }
+                }
+            }
+            Action::WifiScroll(delta) => {
+                let dims = match self.popup.as_ref() {
+                    Some(Popup {
+                        surface,
+                        kind: PopupKind::Network(_),
+                    }) => Some((surface.width, surface.height)),
+                    _ => None,
+                };
+                let total = self.widgets.wifi.networks.len();
+                if let Some((_, h)) = dims {
+                    if let Some(Popup {
+                        kind: PopupKind::Network(state),
+                        ..
+                    }) = self.popup.as_mut()
+                    {
+                        if state.password.is_none() {
+                            popup::network_scroll(state, total, h, delta);
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
             Action::TrayMenu {
                 service,
                 path,
@@ -1920,6 +2198,14 @@ impl App {
                 PopupKind::Power(state) => {
                     popup::draw_power(&mut self.renderer, &self.config, state, w, h)
                 }
+                PopupKind::Network(state) => popup::draw_network(
+                    &mut self.renderer,
+                    &self.config,
+                    state,
+                    &self.widgets.wifi,
+                    w,
+                    h,
+                ),
                 PopupKind::TrayMenu(state) => {
                     let items = popup::tray_menu_level(&state.tree, &state.stack);
                     popup::draw_tray_menu(
@@ -2240,12 +2526,14 @@ impl OutputHandler for App {
             control.destroy();
         }
         self.mono_surfaces.retain(|m| m.output != output);
+        self.backdrops.retain(|b| b.output != output);
         if self
             .popup
             .as_ref()
             .is_some_and(|p| p.surface.output == output)
         {
             self.popup = None;
+            self.backdrops.clear();
         }
         if self.toasts.as_ref().is_some_and(|t| t.output == output) {
             self.toasts = None;
@@ -2282,12 +2570,21 @@ impl LayerShellHandler for App {
             self.mono_surfaces.remove(pos);
             return;
         }
+        if let Some(pos) = self
+            .backdrops
+            .iter()
+            .position(|b| b.layer.wl_surface() == surface)
+        {
+            self.backdrops.remove(pos);
+            return;
+        }
         if self
             .popup
             .as_ref()
             .is_some_and(|p| p.surface.layer.wl_surface() == surface)
         {
             self.popup = None;
+            self.backdrops.clear();
             return;
         }
         if self
@@ -2360,6 +2657,39 @@ impl LayerShellHandler for App {
                             mono.configured = true;
                             mono.layer.commit();
                             mono._buffer = Some((pool, buffer));
+                        }
+                    }
+                }
+                let _ = self.conn.flush();
+            }
+            return;
+        }
+        if let Some(idx) = self
+            .backdrops
+            .iter()
+            .position(|b| b.layer.wl_surface() == surface)
+        {
+            if self.backdrops[idx]._buffer.is_none() {
+                let (bw, bh) = if w > 0 && h > 0 {
+                    (w, h)
+                } else {
+                    let (ow, oh) = self.output_size(&self.backdrops[idx].output);
+                    (ow.max(1) as u32, oh.max(1) as u32)
+                };
+                let len = bw as usize * bh as usize * 4;
+                if let Ok(mut pool) = SlotPool::new(len + 64, &self.shm) {
+                    if let Ok((buffer, _canvas)) = pool.create_buffer(
+                        bw as i32,
+                        bh as i32,
+                        (bw * 4) as i32,
+                        wl_shm::Format::Argb8888,
+                    ) {
+                        // Zero-filled sparse buffer: fully transparent, no pages
+                        // are dirtied, so this click catcher costs ~0 RAM.
+                        if buffer.attach_to(surface).is_ok() {
+                            let bd = &mut self.backdrops[idx];
+                            bd.layer.commit();
+                            bd._buffer = Some((pool, buffer));
                         }
                     }
                 }
@@ -2576,6 +2906,7 @@ impl PointerHandler for App {
         enum Target<'a> {
             Bar(&'a BarSurface),
             Popup(&'a Popup),
+            Backdrop,
             Toasts(&'a OverlaySurface),
             Lock(&'a LockSurface),
         }
@@ -2599,6 +2930,12 @@ impl PointerHandler for App {
                 .filter(|p| p.surface.layer.wl_surface() == &event.surface)
             {
                 Some(Target::Popup(p))
+            } else if self
+                .backdrops
+                .iter()
+                .any(|b| b.layer.wl_surface() == &event.surface)
+            {
+                Some(Target::Backdrop)
             } else {
                 self.toasts
                     .as_ref()
@@ -2619,6 +2956,12 @@ impl PointerHandler for App {
             let (hits, output) = match &target {
                 Target::Bar(b) => (b.hits.as_slice(), b.output.clone()),
                 Target::Popup(p) => (p.surface.hits.as_slice(), p.surface.output.clone()),
+                Target::Backdrop => {
+                    if matches!(event.kind, PointerEventKind::Press { .. }) {
+                        actions.push(Action::ClosePopup);
+                    }
+                    continue;
+                }
                 Target::Toasts(t) => (t.hits.as_slice(), t.output.clone()),
                 Target::Lock(s) => (s.hits.as_slice(), s.output.clone()),
             };

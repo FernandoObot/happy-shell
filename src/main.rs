@@ -58,6 +58,7 @@ COMMANDS (sent to the running instance; useful for compositor keybindings):
     launcher       Toggle the application launcher
     power          Toggle the power menu
     calendar       Toggle the calendar popup
+    network        Toggle the native Wi-Fi / network popup
     reading        Toggle the warm reading / night-light mode
     lock           Lock the session (GNOME-style login / lock screen)
     brightness-up  Raise the backlight by 10 % (shows the OSD)
@@ -93,8 +94,8 @@ fn parse_args() -> Result<Cli> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "launcher" | "power" | "calendar" | "reading" | "lock" | "brightness-up"
-            | "brightness-down" | "close" => {
+            "launcher" | "power" | "calendar" | "network" | "reading" | "lock"
+            | "brightness-up" | "brightness-down" | "close" => {
                 return Ok(Cli::Command(arg));
             }
             "greeter" | "greeter-sync" => {
@@ -190,7 +191,8 @@ fn run(config_path: Option<&Path>) -> Result<()> {
     app.set_update_tx(update_tx.clone());
     let mut refreshers = Vec::new();
     services::audio::spawn(update_tx.clone());
-    refreshers.push(services::network::spawn(update_tx.clone()));
+    let network_tx = services::network::spawn(update_tx.clone());
+    app.set_network_tx(network_tx);
     refreshers.push(services::bluetooth::spawn(update_tx.clone()));
     refreshers.push(services::mpris::spawn(update_tx.clone()));
     services::tray::spawn(update_tx.clone(), tray_icon_size);

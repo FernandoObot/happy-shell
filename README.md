@@ -42,6 +42,16 @@ acento.
   `←`/`→` para cambiar de mes.
 - **Menú de energía** — Apagar, Reiniciar, Suspender y Cerrar sesión, con teclado o ratón.
   Los comandos se pueden sobreescribir en la config.
+- **Red / Wi-Fi nativo** — clic en el widget `network`: popup propio de Wi-Fi sobre
+  **NetworkManager por D-Bus** (sin `nm-applet` ni `nmcli`): lista de redes con señal,
+  candado y marca de conectada; conecta a redes abiertas o con perfil guardado y pide la
+  contraseña para redes nuevas; interruptor para activar/desactivar el Wi-Fi y botón
+  **Actualizar** para escanear. Se maneja con ratón o teclado. El clic derecho sigue abriendo
+  `nm-connection-editor`.
+- **Popups que se cierran al pulsar fuera** — cualquier popup (calendario, launcher,
+  energía, bandeja, red…) se cierra con `Esc`, al elegir una acción o al hacer clic fuera
+  de él (superficies de fondo transparentes, sin coste de RAM). La barra sigue siendo
+  clicable para cambiar directamente de un popup a otro.
 - **Notificaciones** — servidor `org.freedesktop.Notifications` propio con toasts apilados
   bajo la barra a la derecha. Si mako/dunst tiene el nombre, espera y toma el relevo cuando
   se detiene; no hay conflicto mientras conviven.
@@ -70,13 +80,15 @@ acento.
   `layer-rule`, en GPU) → apagado.
 - **Bandeja del sistema** — StatusNotifierItem por D-Bus (zbus), con iconos del tema o
   `IconPixmap`. Si la app exporta un menú **DBusMenu** (`com.canonical.dbusmenu`, como
-  nm-applet, Discord, Steam…), el clic abre ese menú en un popup propio: etiquetas, iconos,
+  Discord, Steam…), el clic abre ese menú en un popup propio: etiquetas, iconos,
   separadores, elementos deshabilitados, checks (activar/desactivar) y submenús navegables
   (con fila «atrás»). Si no tiene menú, se usan `Activate` / `ContextMenu` del protocolo SNI.
-- **Control por IPC** — `happy-shell launcher|power|calendar|reading|lock|brightness-up|brightness-down|close`
+- **Control por IPC** — `happy-shell launcher|power|calendar|network|reading|lock|brightness-up|brightness-down|close`
   para atajos del compositor, y notificaciones, volumen, red, bluetooth y MPRIS sin scripts
   externos.
-- **Ligero** — sin GPU para la barra, sin daemons extra, ~25 MB en total con los helpers.
+- **Ligero** — sin GPU para la barra, sin daemons extra: audio nativo sobre el socket de
+  **PipeWire-Pulse** (sin `pactl subscribe`) y red nativa por **D-Bus** (sin `nmcli` ni
+  `nm-applet`), ~15–19 MB en total.
 - **Configurable** — un `config.kdl` con paleta derivada de **un solo acento**, tipografía,
   tamaños, colores, módulos, formatos, iconos y acciones por widget.
 
@@ -112,15 +124,17 @@ datos o su acción no hace nada.
 
 | Herramienta | Uso | Paquete Debian/Ubuntu |
 |---|---|---|
-| `pactl` | volumen y micrófono | `pulseaudio-utils` |
 | `wpctl` | acciones de volumen/mute y tope del 200 % | `wireplumber` |
 | `brightnessctl` | brillo: scroll en `backlight` y teclas `brightness-up/down` con OSD | `brightnessctl` |
 | `playerctl` | MPRIS y botones multimedia | `playerctl` |
-| `nmcli` | estado de red | `network-manager` |
 | `bluetoothctl` | estado y encendido de bluetooth | `bluez` |
 | `rsvg-convert` | iconos SVG (bandeja y launcher) | `librsvg2-bin` |
 | `kitty`, `btop` | acciones por defecto (terminal, clic derecho en cpu/ram/temp) | `kitty`, `btop` |
 | `blueman-manager`, `nm-connection-editor`, `pavucontrol` | clic derecho/aplicaciones de red, bluetooth y audio | `blueman`, `network-manager-gnome`, `pavucontrol` |
+
+El estado de **red** se consulta directamente a NetworkManager por D-Bus (basta con el
+servicio `network-manager` activo; no hacen falta `nmcli` ni `nm-applet`) y el de
+**audio** al socket nativo de PipeWire-Pulse (no hace falta `pactl`).
 
 ## Instalación
 
@@ -401,11 +415,11 @@ greeter {
 | `tray` | bandeja StatusNotifierItem (`icon-size`, `spacing`) |
 | `bluetooth` | estado y toggle integrado; clic derecho: blueman |
 | `clock` | reloj `strftime`; clic abre el calendario |
-| `network` | wifi / ethernet / desconectado vía `nmcli`; clic: `nm-connection-editor` |
+| `network` | wifi / ethernet / desconectado vía NetworkManager (D-Bus); clic izquierdo: popup Wi-Fi nativo (redes, contraseña, activar/desactivar, actualizar); clic derecho: `nm-connection-editor` |
 | `mpris`, `media-prev`, `media-play`, `media-next` | reproductor activo y controles (iconos por reproductor, `max-length`) |
 | `reading` | botón de modo lectura en 3 estados (apagado → luz cálida → blanco y negro) |
-| `microphone` | mute del micrófono; clic para alternar |
-| `volume` | volumen del sink, mute y scroll ±5 % con tope 200 % (`wpctl -l 2.0`); OSD inferior (ámbar por encima del 100 %); clic: mute, clic derecho: pavucontrol |
+| `microphone` | mute del micrófono (estado nativo de PipeWire-Pulse); clic para alternar |
+| `volume` | volumen del sink leído de PipeWire-Pulse en tiempo real (`SUBSCRIBE` nativo), mute y scroll ±5 % con tope 200 % (`wpctl -l 2.0`); OSD inferior (ámbar por encima del 100 %); clic: mute, clic derecho: pavucontrol |
 | `backlight`, `battery` | brillo y batería desde `/sys`; scroll en `backlight`: ±10 % con OSD (`brightnessctl`, ámbar por encima del 60 %); batería leída de sysfs cada 1 s: OSD de baja (`warning` 20 %, ámbar), crítica (`critical` 10 %, rojo), cargador conectado (morado) y desconectado (gris si está por encima del umbral; ámbar/rojo si está bajo); tooltip con porcentaje/estado |
 | `power` | menú de energía nativo (`shutdown`, `reboot`, `suspend`, `logout` configurables) |
 | `workspaces` (opcional) | workspaces de niri por output; si no está en ninguna sección no se abre su IPC |
@@ -418,8 +432,9 @@ Placeholders en formatos: `{gauge}`, `{usage}`, `{used}`, `{total}`, `{percentag
 Acciones por widget: `click`, `click-right`, `scroll-up`, `scroll-down`.
 Una cadena vacía (`click ""`) desactiva la acción por defecto. El clic izquierdo por
 defecto de `cpu`/`memory`/`temperature` hace un refresco inmediato puntual (no cambia el
-ritmo normal de actualización); el scroll hacia arriba de `volume` usa
-`wpctl set-volume -l 2.0 …` para no pasar del 200 %.
+ritmo normal de actualización); el clic izquierdo de `network` abre el popup Wi-Fi nativo
+(por defecto) y el scroll hacia arriba de `volume` usa `wpctl set-volume -l 2.0 …` para no
+pasar del 200 %.
 
 **Tooltips**: al posar el cursor sobre un widget de la barra se muestra debajo una pequeña
 etiqueta con su información (p. ej. `Brillo: 73%`, `Volumen: 130%`, `RAM: 2.0 GB / 8.0 GB
@@ -434,6 +449,7 @@ desaparecen al salir de la barra o abrir un popup.
 | `happy-shell launcher` | abre/cierra el launcher |
 | `happy-shell power` | abre/cierra el menú de energía |
 | `happy-shell calendar` | abre/cierra el calendario |
+| `happy-shell network` | abre/cierra el popup de red / Wi-Fi |
 | `happy-shell reading` | cicla el modo lectura (apagado → luz cálida → blanco y negro) |
 | `happy-shell lock` | bloquea la sesión (pantalla de inicio/bloqueo) |
 | `happy-shell brightness-up` / `brightness-down` | sube/baja el brillo un 10 % y muestra el OSD |
@@ -452,12 +468,17 @@ Teclado en los popups:
   `Inicio/Fin`, `Enter` para abrir, `Esc` para cerrar. Rueda del ratón para desplazar.
 - **Calendario**: `←`/`→` cambian de mes, `Esc` o clic en un día cierran.
 - **Energía**: `↑`/`↓` eligen, `Enter` ejecuta, `Esc` cierra.
+- **Red / Wi-Fi**: `↑`/`↓` eligen red, `Enter` conecta (abierta/guardada) o abre el campo
+  de contraseña; escribe la contraseña y pulsa `Enter` para conectar o `Esc` para cancelar.
+  Interruptor Wi-Fi y botón `Actualizar` con ratón; rueda del ratón para desplazar la lista.
 - **Bloqueo / inicio de sesión**: escribe la contraseña, `Enter` o la flecha morada
   desbloquean; el botón de energía (arriba a la derecha) abre el menú de energía con
   `↑`/`↓`/`Enter`/`Esc` o clic.
 - **Menú de bandeja**: clic en un icono con menú lo abre; clic en una entrada ejecuta su
   acción (`Event "clicked"`), clic en una entrada con flecha entra al submenú, `←` o
   `Retroceso` o la fila «atrás» vuelven al nivel anterior, `Esc` cierra.
+- **Clic fuera**: cualquier clic fuera de un popup abierto lo cierra (sin cerrar la barra:
+  puedes pulsar otro widget para cambiar de popup).
 
 ## Recursos
 
@@ -465,10 +486,10 @@ Medido en release con dos monitores (1440×900 + 1920×1080) y todos los widgets
 
 | Métrica | Valor |
 |---|---|
-| RAM en reposo (RSS, proceso barra) | ~15–19 MB |
-| Pico de RAM (VmHWM) | ~17–21 MB |
-| Helper `pactl subscribe` (hijo) | ~5.7 MB |
-| **Total shell + helper** | **~25 MB** |
+| RAM en reposo (RSS, proceso barra) | ~15 MB (medido 14,9 MB) |
+| Pico de RAM (VmHWM) | ~17 MB (medido 16,7 MB) |
+| Subprocesos de audio/red | **0** (PipeWire-Pulse nativo + NetworkManager por D-Bus) |
+| **Total shell** | **~15 MB** |
 | CPU en reposo (proceso + hijos de polling) | ~2.5–3 % de un núcleo |
 | Binario (stripped) | ~5.9 MB |
 | Objetivo de diseño | < 50 MB |
@@ -497,18 +518,18 @@ src/
 ├── wallpaper.rs       # fondo skwd-wall por monitor + snapshot legible por el greeter
 ├── pam.rs             # autenticación PAM vía dlopen(libpam.so.0) sin cabeceras
 ├── bar.rs             # layout de la barra, widgets, gauges, separadores y zonas clicables
-├── popup.rs           # launcher, calendario, energía, toasts, menú de bandeja y OSD inferior
+├── popup.rs           # launcher, calendario, energía, red/Wi-Fi, toasts, bandeja y OSD
 ├── launcher.rs        # parseo de .desktop, filtrado y lanzamiento de apps
 ├── icons.rs           # iconos del tema: PNG, SVG (rsvg-convert), rutas absolutas
-├── ipc.rs             # socket de control (happy-shell launcher|power|calendar|reading|lock|brightness-up|brightness-down|close)
+├── ipc.rs             # socket de control (happy-shell launcher|power|calendar|network|reading|lock|brightness-up|brightness-down|close)
 ├── render.rs          # renderer CPU (tiny-skia) + texto cacheado (cosmic-text) → ARGB
 ├── niri.rs            # cliente IPC de niri (workspaces y output enfocado)
 ├── config.rs          # parseo KDL y paleta grafito derivada del acento
 ├── state.rs           # estado de los widgets y mensajes Update
 └── services/
     ├── sys.rs           # /proc y /sys: CPU, RAM, temperatura, brillo, batería
-    ├── audio.rs         # pactl subscribe → volumen y mute de sink/source
-    ├── network.rs       # nmcli (polling con refresco bajo demanda)
+    ├── audio.rs         # protocolo nativo PipeWire-Pulse (AUTH/SUBSCRIBE) → volumen y mute
+    ├── network.rs       # NetworkManager por D-Bus: estado, Wi-Fi, escaneo y conexión
     ├── bluetooth.rs     # bluetoothctl (polling con refresco bajo demanda)
     ├── mpris.rs         # playerctl (polling con refresco bajo demanda)
     ├── tray.rs          # bandeja SNI con zbus: watcher, items, iconos e interacción
@@ -543,7 +564,10 @@ Archivos del greeter: `setup-greeter.sh` y las plantillas `greeter/niri.kdl.in`,
   tooltips al pasar el cursor, tope de volumen al 200 % y OSD inferior de volumen/brillo
   (ámbar por encima del 100 % en volumen y del 60 % en brillo), más avisos de batería baja,
   crítica y cargador conectado/desconectado.
-- [ ] **Ideas futuras** — más popups (volumen, red, bluetooth).
+- [x] **Red, audio y popups nativos** — popup Wi-Fi propio con NetworkManager por D-Bus
+  (sustituye a `nm-applet`), cliente nativo PipeWire-Pulse sin `pactl subscribe`, y cierre
+  de cualquier popup al hacer clic fuera.
+- [ ] **Ideas futuras** — más popups (volumen, bluetooth).
 
 ## Créditos
 

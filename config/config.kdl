@@ -96,7 +96,7 @@ modules {
         format-wifi "󰖩"
         format-ethernet "󰈀 wired"
         format-disconnected "󰤮"
-        click "nm-connection-editor"
+        // click opens the native Wi-Fi popup; right click opens nm-connection-editor.
     }
     volume {
         format "{icon} {volume}%"

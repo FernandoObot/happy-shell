@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use calloop::channel::Sender;
 
-/// Path of the control socket used by `happy-shell launcher|power|calendar|close`.
+/// Path of the control socket used by `happy-shell launcher|power|calendar|network|close`.
 pub fn socket_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         PathBuf::from(dir).join("happy-shell.sock")

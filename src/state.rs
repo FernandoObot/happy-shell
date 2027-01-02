@@ -16,6 +16,27 @@ pub struct NetworkState {
     pub name: Option<String>,
 }
 
+/// One visible Wi-Fi access point (merged by SSID).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub strength: u8,
+    pub secured: bool,
+    pub connected: bool,
+    /// A saved NetworkManager profile exists for this SSID.
+    pub known: bool,
+}
+
+/// State shown in the native Wi-Fi popup.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WifiState {
+    pub available: bool,
+    pub enabled: bool,
+    pub networks: Vec<WifiNetwork>,
+    pub error: Option<String>,
+    pub connecting: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BluetoothState {
     pub powered: bool,
@@ -247,6 +268,7 @@ pub struct Widgets {
     pub sys: SysState,
     pub audio: AudioState,
     pub network: NetworkState,
+    pub wifi: WifiState,
     pub bluetooth: BluetoothState,
     pub mpris: MprisState,
     pub tray: Vec<TrayItem>,
@@ -261,6 +283,7 @@ impl Widgets {
         match update {
             Update::Audio(v) => replace(&mut self.audio, v),
             Update::Network(v) => replace(&mut self.network, v),
+            Update::Wifi(v) => replace(&mut self.wifi, v),
             Update::Bluetooth(v) => replace(&mut self.bluetooth, v),
             Update::Mpris(v) => replace(&mut self.mpris, v),
             Update::Tray(v) => replace(&mut self.tray, v),
@@ -287,6 +310,7 @@ fn replace<T: PartialEq>(slot: &mut T, new: T) -> bool {
 pub enum Update {
     Audio(AudioState),
     Network(NetworkState),
+    Wifi(WifiState),
     Bluetooth(BluetoothState),
     Mpris(MprisState),
     Tray(Vec<TrayItem>),
